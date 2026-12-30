@@ -1,0 +1,144 @@
+# open-ptcon
+
+> **Zero-dependency C++20 native Pro Tools EUCON (`EuDOF` + `EUBM`) core engine & control-surface bridge daemon** (`opendof-bridge`) — connect mobile OSC apps, Web virtual mixers, DIY hardware controllers, and third-party surfaces directly to Pro Tools **without running `EuControl.app` or `MC_Client`**.
+>
+> **零外部重依赖的 C++20 原生 Pro Tools EUCON（`EuDOF` + `EUBM`）核心协议引擎与控台桥接守护进程** —— 无需启动 `EuControl.app` 或 `MC_Client`，直接把手机 OSC、网页虚拟控台、DIY 硬件和第三方控台连上 Pro Tools。
+
+---
+
+## Architecture / 架构概览
+
+```
+[Phone OSC / TouchOSC]   [Web Virtual Mixer]   [Future DIY / USB / Third-Party Surface]
+         \                       |                       /
+          v                      v                      v
+  ┌──────────────────────────────────────────────────────────┐
+  │  Adapters: osc_udp_adapter (UDP) + web_ws_adapter (WS)   │
+  └───────────────────────────┬──────────────────────────────┘
+                              v
+  ┌──────────────────────────────────────────────────────────┐
+  │  SurfaceBridge: Multi-device Bank Views, Bank Link PT,   │
+  │  Shared Upstream Subscriptions, Touch Anti-Echo,         │
+  │  Non-blocking Drop-Old-Keep-Latest Egress (30 FPS Meter) │
+  └───────────────────────────┬──────────────────────────────┘
+                              v
+  ┌──────────────────────────────────────────────────────────┐
+  │  EuDOFEngine (C++20 Core):                               │
+  │   • Streaming DofFramer + OrderedSendQueue + Token Guard │
+  │   • TopologyAndSubscriptionManager + SlotAllocator       │
+  │   • MeterEngine (Fixed UDP EUBM + 0x008D + Anti-Flash)   │
+  │   • Sync Callback ACK Bypass (0x0012/0x0004/0x0015/0x45) │
+  └───────────────────────────┬──────────────────────────────┘
+                              v
+         [Local Loopback TCP (EuDOF) + UDP (EUBM) <-> Pro Tools]
+```
+
+### Design Principles / 设计原则
+- **Pure C++20, Zero External Heavy Dependencies**: Builds out-of-the-box with CMake + Clang/GCC (`-std=c++20 -Wall -Wextra -Wpedantic`, 0 warnings).
+- **Control-Surface Bridge Only**: Dedicated strictly to real-time hardware/software control-surface bridging (no bundled AI/Agent or macro-scripting layer).
+- **Clean-Room Interoperability**: **NEVER bundles, links, or `dlopen`s Avid's `libEuCon2.dylib`**. Pro Tools itself loads its own EUCON runtime; `opendof-bridge` only checks disk presence to guide onboarding and communicates over local loopback EuDOF/EUBM sockets.
+- **OS Isolation Layer (`src/platform/`)**: macOS implemented first (`dns-sd`, `scutil`, `lsof`); Windows stub (`src/platform/win_stub/`) preserves clean cross-platform boundaries.
+
+---
+
+## Verified Capabilities / 已实测通过的核心功能
+
+Tested live against **Pro Tools 2026.4** on macOS (isolated temporary sessions, `EuControl.app` & `MC_Client` stopped):
+
+| Area / 模块 | Capabilities / 功能 | Live Verification / 实测指标 |
+|---|---|---|
+| **Channel Strips / 通道条** | Track enumeration (names, colors, types), bidirectional Volume Faders (`et=1` Touch + 1024-step dB table), Mute / Solo / Select / Record Arm + LED callbacks | **1.53 ms** explicit-touch RTT / **2.30 ms** auto-touch RTT; Mute/Solo/Select **1.75–2.56 ms** |
+| **Live Metering / 实时电平表** | `EUBM` UDP batched Main (`p23=63`) + Gain Reduction (`p23=73`) meters across multi-page banking, 30 FPS per-device throttling, zero slot leaks | 16-track Page 1 ↔ Page 2 verified (`-18.0 dBFS` → `0.7` exact, zero cross-talk, `unsafe_slots=0`) |
+| **Multi-Surface & Banking / 多设备翻页** | Simultaneous UDP OSC + WebSocket devices, independent banks, shared upstream refcounting, **Bank Link PT** (`0x71` leftmost write + `0x7F` DAW focus follow), live in-session add-track hot refresh (`0x0015`) | 12→13 track live edit (`conn_epoch=1`, `session_instance_id=1`, `quarantined_forwarded=0`) |
+| **Transport & Global Commands / 走带与全局命令** | Play / Stop / Record / Loop + full **1,211 Pro Tools native commands** tree enumeration & execution | All **1,211** commands enumerated in **26.0 ms**; Play/Stop verified via PTSL |
+| **Automation Mode / 自动化模式** | Read & set track Automation Mode (`Off`, `Read`, `Write`, `Touch`, `Latch`, `Touch/Latch`) via `role=19` + 12-entry table | `Off → Touch → Read` confirmed by live `0x002F` readback |
+| **AAX Plugins / AAX 插件全控** | Headless plugin catalog browsing (45 categories), mount/unmount on slots A–J, read all parameters & live `TSIL` display strings, relative parameter nudge, bypass toggle (`prim=9` active LED), plugin window open/close (`Attr 80`) | Mounted `Dyn3 Compressor/Limiter`, nudged `Threshold` `-24.0 dB → -24.2 dB`, Bypass ON/OFF verified (`43–74 ms`), clean unmount |
+| **Sends (A–J) & I/O Routing / 发送与路由** | Enumerate physical I/O & bus choices, assign Sends/Inputs/Outputs (no blind retry on timeout), list active sends, adjust send levels with `TSIL` readback | 7 physical + 53 buses enumerated; Send A assigned to bus in **695.8 ms** (zero timeout), level nudge verified |
+| **Pan & 3D Surround / 声像与三维全景** | Mono/Stereo Pan (`mode=5` with mandatory Touch) & 3D Surround/Atmos XYZ path (`p23=56` + Height) | Live mono Pan verified `100 (C) → 35 (-65% L) → 100 (C)` via OSC + `TSIL` |
+
+---
+
+## Quick Start / 快速上手 (macOS)
+
+### 1. Build & Run Offline Unit Tests / 编译与离线单测
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+```
+
+### 2. Run in Dry-Run Demo Mode (No Pro Tools Required) / 无 Pro Tools 离线体验
+```bash
+./build/opendof-bridge --dry-run --osc-port 9000 --http-port 8080 --web-dir web-test
+```
+Open `http://127.0.0.1:8080` in your browser to test the built-in virtual OSC mixer (16 simulated tracks).
+
+### 3. Run Live with Pro Tools / 连接真实 Pro Tools
+Prerequisites:
+- Pro Tools installed with Avid EUCON enabled in **Setup → Peripherals → Ethernet Controllers → Enable EUCON** (requires Avid's EUCON workstation runtime installed on the system so Pro Tools loads its own `libEuCon2.dylib`).
+- Quit `EuControl.app` (and `MC_Client` if running) so `opendof-bridge` connects cleanly without contention.
+
+```bash
+./build/opendof-bridge --osc-port 9000 --http-port 8080 --web-dir web-test
+```
+- **Browser Virtual Mixer**: `http://127.0.0.1:8080`
+- **Phone OSC Apps** (e.g. TouchOSC / Open Stage Control on the same Wi-Fi): point UDP OSC host to the LAN IP printed on startup, port `9000`, and send `/sync 1` to receive an immediate bank snapshot.
+
+---
+
+## Default OSC Address Map / 默认 OSC 地址表
+
+| OSC Address | Arguments | Direction | Description |
+|---|---|---|---|
+| `/sync` | `1` | Device → Bridge | Request full bank & host-state snapshot |
+| `/bank/prev`, `/bank/next`, `/bank/offset` | `1` / `int` | Bidirectional | Page bank left/right or jump to 0-based track offset |
+| `/bank/link_pt` | `0` or `1` | Bidirectional | Toggle bidirectional Bank Link PT |
+| `/strip/{1..N}/fader` | `float [0..1]` | Bidirectional | Track volume fader |
+| `/strip/{1..N}/touch` | `0` or `1` | Device → Bridge | Capacitive fader touch begin/end (optional; auto-touch supported) |
+| `/strip/{1..N}/fader/text`, `/strip/{1..N}/name`, `/strip/{1..N}/color` | `string` | Bridge → Device | Live dB display, track name, `#rrggbb` color |
+| `/strip/{1..N}/pan` | `float [-1..1]` | Bidirectional | Track primary Pan |
+| `/strip/{1..N}/mute`, `solo`, `select`, `rec` | `0` or `1` | Bidirectional | Strip switches & live LED feedback |
+| `/strip/{1..N}/meter`, `meter_gr` | `float [0..1]` (`-1` unavailable) | Bridge → Device | Live Main & Gain Reduction meters |
+| `/strip/{1..N}/auto_mode` | `string` (`Read`/`Touch`/`Latch`/`Write`/`Off`) or `int 0..5` | Device → Bridge | Set track Automation Mode |
+| `/strip/{1..N}/plugin/{a..j}/bypass` | `1` | Device → Bridge | Toggle insert slot bypass |
+| `/strip/{1..N}/plugin/{a..j}/window` | `0` or `1` | Device → Bridge | Request plugin window open/close |
+| `/strip/{1..N}/plugin/{a..j}/param` | `string name_or_idx, int delta` | Device → Bridge | Relative nudge on plugin parameter |
+| `/strip/{1..N}/send/{a..j}/level` | `int delta` | Device → Bridge | Relative nudge on send level |
+| `/selected/pan3d/xyz` | `float x, float y, float z` | Device → Bridge | 3D Surround / Atmos multi-axis pan gesture |
+| `/selected/plugin/{a..j}/bypass\|window\|param` | same as above | Device → Bridge | Control plugin on currently selected track |
+| `/transport/play`, `stop`, `record`, `loop` | `1` | Device → Bridge | Transport controls |
+| `/cmd/exec` | `string path` | Device → Bridge | Execute any of Pro Tools' 1,211 native commands (e.g. `Edit/Undo`) |
+
+### Local HTTP Diagnostics & Inspection API
+Available on `--http-port` (default `8080`):
+- `GET /api/diagnostics` — live engine health, epoch/session/topology IDs, slot pool & queue counters
+- `GET /api/tracks` — live track list
+- `GET /api/commands[?q=filter]` — enumerate all 1,211 Pro Tools commands
+- `GET /api/exec?q=<command_path>` — execute a global command
+- `GET /api/track/{idx}/auto_mode[?set=Touch]` — read/set automation mode
+- `GET /api/track/{idx}/pan` — read Pan parameters with live `TSIL` state
+- `GET /api/track/{idx}/plugins` — list mounted AAX plugins
+- `GET /api/track/{idx}/plugin/{a..j}/catalog[?cat=Dynamics]` — browse installed AAX catalog
+- `GET /api/track/{idx}/plugin/{a..j}/mount?name=<plugin|none>[&cat=...]` — mount/unmount AAX plugin
+- `GET /api/track/{idx}/plugin/{a..j}/params` / `param?name=...&delta=...` / `bypass` / `window?open=1`
+- `GET /api/track/{idx}/sends` / `io_options?target=send&slot=0` / `route?target=send&cat=bus&delta=1&slot=0` / `send/{a..j}/level?delta=...`
+
+---
+
+## Project Status & Roadmap / 当前状态与路线图
+
+- **Completed**: C++20 core engine, full EUCON protocol feature parity (faders, switches, meters, multi-page banking, Bank Link PT, transport, automation mode, AAX plugins, sends/I/O, 1,211 commands, pan), UDP OSC + WebSocket adapters, built-in Web virtual OSC mixer, 5 offline CTest suites, and live Pro Tools isolated-session verification.
+- **Upcoming**:
+  - **M2.5 Endurance & Studio Hardening**: 30+ minute soak test, same-GUID clone switch, and disconnect/reconnect stress gate before recommending daily commercial session use.
+  - **Profile / Extension System**: Declarative JSON device profile importer (`profiles/`) for community-contributed DIY and third-party controllers.
+  - **Windows Port**: Implement `src/platform/win/` (`Bonjour` / `dns-sd`, Winsock2) against the existing `IPlatform` interface.
+
+---
+
+## Disclaimer / 免责声明
+
+This is an independent open-source interoperability project built for personal hardware/software control-surface integration. It is **not** affiliated with, endorsed by, or sponsored by Avid Technology, Inc. Pro Tools and EUCON are trademarks of Avid Technology, Inc. No proprietary Avid binaries or libraries are included in this repository.
+
+## License
+
+[MIT](LICENSE)

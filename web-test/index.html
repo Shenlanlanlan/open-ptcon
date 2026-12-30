@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>opendof-bridge 虚拟 OSC 测试调音台（原型）</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, monospace; background: #14161a; color: #e6e8ec; margin: 12px; -webkit-user-select: none; user-select: none; }
+  .bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; background: #1e2229; padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; font-size: 13px; }
+  .badge { padding: 2px 8px; border-radius: 4px; background: #2c3340; }
+  .strips { display: grid; grid-template-columns: repeat(8, minmax(105px, 1fr)); gap: 8px; margin-bottom: 10px; overflow-x: auto; }
+  .strip { background: #1e2229; border-top: 4px solid #555; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .name { font-weight: bold; font-size: 12px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fader { writing-mode: vertical-lr; direction: rtl; height: 150px; touch-action: none; }
+  .meter { width: 12px; height: 90px; background: #0e1013; border: 1px solid #333; position: relative; }
+  .meter-fill { position: absolute; bottom: 0; left: 0; right: 0; height: 0%; background: #3ddc84; }
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; width: 100%; }
+  button { background: #2d333f; color: #e6e8ec; border: 1px solid #444c5c; border-radius: 4px; padding: 4px 6px; cursor: pointer; font-size: 11px; }
+  button.on-m { background: #c0392b; } button.on-s { background: #d4ac0d; color: #111; }
+  button.on-sel { background: #2e86de; } button.on-r { background: #e74c3c; }
+  #log { background: #0d0f12; border: 1px solid #2b303a; height: 150px; overflow-y: auto; padding: 8px; font-size: 11px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <strong>opendof-bridge 测试台</strong>
+  <span class="badge" id="st">CONNECTING</span>
+  <span class="badge" id="diag">diag: -</span>
+  <button onclick="sendOsc('/bank/prev',[1])">◀ Bank Prev</button>
+  <span id="boff">Offset: 0</span>
+  <button onclick="sendOsc('/bank/next',[1])">Bank Next ▶</button>
+  <button id="blink" class="on-sel" onclick="toggleBankLink()">Bank Link PT: ON</button>
+  <button onclick="sendOsc('/sync',[1])">全量刷新 /sync</button>
+</div>
+
+<div class="bar">
+  <span>走带:</span>
+  <button id="tp-play" onclick="sendOsc('/transport/play',[1])">Play</button>
+  <button id="tp-stop" onclick="sendOsc('/transport/stop',[1])">Stop</button>
+  <button id="tp-record" onclick="sendOsc('/transport/record',[1])">Rec</button>
+  <button id="tp-loop" onclick="sendOsc('/transport/loop',[1])">Loop</button>
+  <span style="margin-left:16px">3D 声像 (Selected):</span>
+  X<input type="range" min="-1" max="1" step="0.01" value="0" id="p3x" oninput="sendPan3d()">
+  Y<input type="range" min="-1" max="1" step="0.01" value="0" id="p3y" oninput="sendPan3d()">
+  Z<input type="range" min="0" max="1" step="0.01" value="0" id="p3z" oninput="sendPan3d()">
+</div>
+
+<div class="strips" id="strips"></div>
+
+<div class="bar">
+  <span>OSC 消息日志</span>
+  <label><input type="checkbox" id="hideMeter" checked> 过滤高频电平</label>
+  <label><input type="checkbox" id="pauseLog"> 暂停</label>
+  <button onclick="document.getElementById('log').textContent=''">清屏</button>
+</div>
+<div id="log"></div>
+
+<script>
+const stripsEl = document.getElementById('strips');
+const state = Array.from({length: 8}, () => ({mute:0, solo:0, select:0, rec:0}));
+let bankLinkPt = 1;
+for (let i = 1; i <= 8; i++) {
+  const d = document.createElement('div');
+  d.className = 'strip'; d.id = `s${i}`;
+  d.innerHTML = `
+    <div class="name" id="name${i}">Strip ${i}</div>
+    <input type="range" min="-1" max="1" step="0.01" value="0" id="pan${i}" style="width:90%"
+           oninput="sendOsc('/strip/${i}/pan',[parseFloat(this.value)])">
+    <div style="display:flex;gap:8px;align-items:center">
+      <input class="fader" type="range" min="0" max="1" step="0.001" value="0" id="fad${i}"
+             onpointerdown="sendOsc('/strip/${i}/touch',[1])"
+             onpointerup="sendOsc('/strip/${i}/touch',[0])"
+             oninput="sendOsc('/strip/${i}/fader',[parseFloat(this.value)])">
+      <div class="meter"><div class="meter-fill" id="mtr${i}"></div></div>
+    </div>
+    <div id="ftxt${i}" style="font-size:11px;color:#9aa4b2">-inf dB</div>
+    <div class="btns">
+      <button id="m${i}" onclick="toggleBtn(${i},'mute')">M</button>
+      <button id="so${i}" onclick="toggleBtn(${i},'solo')">S</button>
+      <button id="se${i}" onclick="toggleBtn(${i},'select')">Sel</button>
+      <button id="r${i}" onclick="toggleBtn(${i},'rec')">Rec</button>
+    </div>`;
+  stripsEl.appendChild(d);
+}
+
+const ws = new WebSocket(`ws://${location.host}/ws`);
+ws.onopen = () => { logMsg('SYS', 'WebSocket connected'); sendOsc('/sync',[1]); };
+ws.onclose = () => { document.getElementById('st').textContent = 'WS_CLOSED'; };
+ws.onmessage = (ev) => {
+  const m = JSON.parse(ev.data);
+  if (!(document.getElementById('hideMeter').checked && m.addr.endsWith('/meter'))) {
+    logMsg('RX', ev.data);
+  }
+  applyOsc(m.addr, m.args || []);
+};
+
+function sendOsc(addr, args) {
+  const s = JSON.stringify({addr, args});
+  if (ws.readyState === 1) ws.send(s);
+  logMsg('TX', s);
+}
+function toggleBtn(i, key) {
+  state[i-1][key] = state[i-1][key] ? 0 : 1;
+  sendOsc(`/strip/${i}/${key}`, [state[i-1][key]]);
+}
+function toggleBankLink() {
+  bankLinkPt = bankLinkPt ? 0 : 1;
+  sendOsc('/bank/link_pt', [bankLinkPt]);
+}
+function sendPan3d() {
+  sendOsc('/selected/pan3d/xyz', [
+    parseFloat(document.getElementById('p3x').value),
+    parseFloat(document.getElementById('p3y').value),
+    parseFloat(document.getElementById('p3z').value)
+  ]);
+}
+function applyOsc(addr, args) {
+  if (addr === '/bridge/state') document.getElementById('st').textContent = args[0] || '-';
+  if (addr === '/bank/offset') document.getElementById('boff').textContent = `Offset: ${args[0]}`;
+  if (addr === '/bank/link_pt') {
+    bankLinkPt = args[0] ? 1 : 0;
+    const b = document.getElementById('blink');
+    b.textContent = bankLinkPt ? 'Bank Link PT: ON' : 'Bank Link PT: OFF';
+    b.className = bankLinkPt ? 'on-sel' : '';
+  }
+  const m = addr.match(/^\/strip\/(\d+)\/(.+)$/);
+  if (!m) return;
+  const i = parseInt(m[1], 10), sub = m[2];
+  if (i < 1 || i > 8) return;
+  if (sub === 'name') document.getElementById(`name${i}`).textContent = args[0];
+  if (sub === 'color') document.getElementById(`s${i}`).style.borderTopColor = args[0] || '#555';
+  if (sub === 'fader') document.getElementById(`fad${i}`).value = args[0];
+  if (sub === 'fader/text') document.getElementById(`ftxt${i}`).textContent = args[0];
+  if (sub === 'pan') document.getElementById(`pan${i}`).value = args[0];
+  if (sub === 'meter') {
+    const v = args[0];
+    const el = document.getElementById(`mtr${i}`);
+    el.style.height = v < 0 ? '0%' : `${Math.round(v * 100)}%`;
+    el.style.background = v < 0 ? '#555' : '#3ddc84';
+  }
+  if (sub === 'mute') { state[i-1].mute = args[0]; document.getElementById(`m${i}`).className = args[0] ? 'on-m' : ''; }
+  if (sub === 'solo') { state[i-1].solo = args[0]; document.getElementById(`so${i}`).className = args[0] ? 'on-s' : ''; }
+  if (sub === 'select') { state[i-1].select = args[0]; document.getElementById(`se${i}`).className = args[0] ? 'on-sel' : ''; }
+  if (sub === 'rec') { state[i-1].rec = args[0]; document.getElementById(`r${i}`).className = args[0] ? 'on-r' : ''; }
+}
+function logMsg(dir, text) {
+  if (document.getElementById('pauseLog').checked) return;
+  const el = document.getElementById('log');
+  el.textContent += `[${dir}] ${text}\n`;
+  if (el.textContent.length > 20000) el.textContent = el.textContent.slice(-12000);
+  el.scrollTop = el.scrollHeight;
+}
+setInterval(async () => {
+  try {
+    const r = await fetch('/api/diagnostics');
+    const j = await r.json();
+    document.getElementById('diag').textContent =
+      `LAN ${j.lan_ip} | ep=${j.conn_epoch} sess=${j.session_instance_id} topo=${j.topology_rev} slots=${j.active_slots} qFwd=${j.quarantined_forwarded}`;
+  } catch (_) {}
+}, 1500);
+</script>
+</body>
+</html>

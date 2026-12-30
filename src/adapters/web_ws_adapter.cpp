@@ -1,0 +1,585 @@
+#include "adapters/web_ws_adapter.hpp"
+
+#include <arpa/inet.h>
+#include <array>
+#include <cstring>
+#include <fstream>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sstream>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <vector>
+
+namespace opendof::adapters {
+namespace {
+
+// Compact self-contained SHA-1 for RFC 6455 WebSocket handshake (zero OpenSSL dependency).
+std::array<uint8_t, 20> sha1_bytes(const std::string& input) {
+    uint32_t h0 = 0x67452301, h1 = 0xEFCDAB89, h2 = 0x98BADCFE, h3 = 0x10325476, h4 = 0xC3D2E1F0;
+    std::vector<uint8_t> msg(input.begin(), input.end());
+    uint64_t bit_len = static_cast<uint64_t>(msg.size()) * 8;
+    msg.push_back(0x80);
+    while ((msg.size() % 64) != 56) msg.push_back(0);
+    for (int i = 7; i >= 0; --i) msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFF));
+
+    auto rol = [](uint32_t v, int bits) { return (v << bits) | (v >> (32 - bits)); };
+    for (size_t off = 0; off < msg.size(); off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(msg[off + i * 4]) << 24) |
+                   (static_cast<uint32_t>(msg[off + i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(msg[off + i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(msg[off + i * 4 + 3]);
+        }
+        for (int i = 16; i < 80; ++i) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f = 0, k = 0;
+            if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+            uint32_t tmp = rol(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rol(b, 30); b = a; a = tmp;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+    std::array<uint8_t, 20> out{};
+    uint32_t hs[5] = {h0, h1, h2, h3, h4};
+    for (int i = 0; i < 5; ++i) {
+        out[i * 4] = static_cast<uint8_t>((hs[i] >> 24) & 0xFF);
+        out[i * 4 + 1] = static_cast<uint8_t>((hs[i] >> 16) & 0xFF);
+        out[i * 4 + 2] = static_cast<uint8_t>((hs[i] >> 8) & 0xFF);
+        out[i * 4 + 3] = static_cast<uint8_t>(hs[i] & 0xFF);
+    }
+    return out;
+}
+
+std::string base64_encode(const uint8_t* data, size_t len) {
+    static const char* kTbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+        if (i + 2 < len) v |= static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTbl[(v >> 18) & 0x3F]);
+        out.push_back(kTbl[(v >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTbl[(v >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTbl[v & 0x3F] : '=');
+    }
+    return out;
+}
+
+bool send_all(int fd, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::send(fd, p + off, len - off, 0);
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool recv_exact_fd(int fd, uint8_t* dst, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::recv(fd, dst + off, len - off, 0);
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+}  // namespace
+
+WebWsAdapter::WebWsAdapter(bridge::SurfaceBridge& bridge,
+                           core::ICoreEngine& engine,
+                           uint16_t http_port,
+                           std::filesystem::path web_dir)
+    : bridge_(bridge), engine_(engine), http_port_(http_port), web_dir_(std::move(web_dir)) {}
+
+WebWsAdapter::~WebWsAdapter() {
+    stop();
+}
+
+bool WebWsAdapter::start() {
+    if (running_.exchange(true)) return true;
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd_ < 0) {
+        running_.store(false);
+        return false;
+    }
+    int one = 1;
+    setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    timeval tv{0, 150000};
+    setsockopt(listen_fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(http_port_);
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd_, 16) != 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        running_.store(false);
+        return false;
+    }
+    socklen_t alen = sizeof(addr);
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
+        bound_port_ = ntohs(addr.sin_port);
+    }
+    accept_thread_ = std::thread(&WebWsAdapter::accept_loop, this);
+    return true;
+}
+
+void WebWsAdapter::stop() {
+    if (!running_.exchange(false)) return;
+    if (accept_thread_.joinable()) accept_thread_.join();
+    if (listen_fd_ >= 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+}
+
+void WebWsAdapter::accept_loop() {
+    while (running_.load()) {
+        pollfd pfd{listen_fd_, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, 100);
+        if (pr <= 0) continue;
+        sockaddr_in cli{};
+        socklen_t clen = sizeof(cli);
+        int fd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&cli), &clen);
+        if (fd < 0) continue;
+        std::thread(&WebWsAdapter::handle_client, this, fd).detach();
+    }
+}
+
+bool WebWsAdapter::send_ws_text(int fd, const std::string& text) {
+    std::lock_guard<std::mutex> lk(ws_send_mu_);
+    std::vector<uint8_t> frame;
+    frame.push_back(0x81);  // FIN + text
+    if (text.size() < 126) {
+        frame.push_back(static_cast<uint8_t>(text.size()));
+    } else if (text.size() <= 65535) {
+        frame.push_back(126);
+        frame.push_back(static_cast<uint8_t>((text.size() >> 8) & 0xFF));
+        frame.push_back(static_cast<uint8_t>(text.size() & 0xFF));
+    } else {
+        return false;
+    }
+    frame.insert(frame.end(), text.begin(), text.end());
+    return send_all(fd, frame.data(), frame.size());
+}
+
+void WebWsAdapter::handle_client(int fd) {
+    char req_buf[4096];
+    ssize_t n = ::recv(fd, req_buf, sizeof(req_buf) - 1, 0);
+    if (n <= 0) {
+        ::close(fd);
+        return;
+    }
+    req_buf[n] = '\0';
+    std::string req(req_buf, static_cast<size_t>(n));
+
+    if (req.find("Upgrade: websocket") != std::string::npos ||
+        req.find("Upgrade: WebSocket") != std::string::npos) {
+        auto kpos = req.find("Sec-WebSocket-Key:");
+        if (kpos == std::string::npos) {
+            ::close(fd);
+            return;
+        }
+        auto kend = req.find("\r\n", kpos);
+        std::string key = req.substr(kpos + 18, kend - (kpos + 18));
+        while (!key.empty() && key.front() == ' ') key.erase(key.begin());
+        auto digest = sha1_bytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        std::string accept_val = base64_encode(digest.data(), digest.size());
+        std::string resp =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + accept_val + "\r\n\r\n";
+        if (!send_all(fd, resp.data(), resp.size())) {
+            ::close(fd);
+            return;
+        }
+
+        const std::string dev_id = "web:" + std::to_string(next_client_id_.fetch_add(1));
+        bridge::DeviceViewConfig cfg;
+        cfg.device_id = dev_id;
+        cfg.bank_size = 8;
+        bridge_.register_device(cfg, [this, fd](const bridge::BridgeAction& act) {
+            for (const auto& om : bridge_action_to_osc(act)) {
+                send_ws_text(fd, osc_to_json(om));
+            }
+        });
+
+        while (running_.load()) {
+            uint8_t hdr[2];
+            if (!recv_exact_fd(fd, hdr, 2)) break;
+            uint8_t opcode = hdr[0] & 0x0F;
+            bool masked = (hdr[1] & 0x80) != 0;
+            uint64_t plen = hdr[1] & 0x7F;
+            if (plen == 126) {
+                uint8_t ext[2];
+                if (!recv_exact_fd(fd, ext, 2)) break;
+                plen = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
+            } else if (plen == 127 || plen > 65535) {
+                break;
+            }
+            uint8_t mask[4] = {};
+            if (masked && !recv_exact_fd(fd, mask, 4)) break;
+            std::string payload(static_cast<size_t>(plen), '\0');
+            if (plen > 0 && !recv_exact_fd(fd, reinterpret_cast<uint8_t*>(payload.data()), static_cast<size_t>(plen))) {
+                break;
+            }
+            if (masked) {
+                for (size_t i = 0; i < payload.size(); ++i) payload[i] ^= mask[i % 4];
+            }
+            if (opcode == 0x8) break;  // Close
+            if (opcode == 0x1) {       // Text
+                if (auto om = json_to_osc(payload); om.has_value()) {
+                    if (auto act = osc_to_bridge_action(*om, dev_id); act.has_value()) {
+                        bridge_.handle_device_action(*act);
+                    }
+                }
+            }
+        }
+        bridge_.unregister_device(dev_id);
+        ::close(fd);
+        return;
+    }
+
+    // Simple HTTP endpoints: `/api/*` JSON API and `/` -> `web-test/index.html`
+    auto json_esc = [](const std::string& s) {
+        std::string o;
+        o.reserve(s.size() + 8);
+        for (char c : s) {
+            if (c == '\"') o += "\\\"";
+            else if (c == '\\') o += "\\\\";
+            else if (c == '\n') o += "\\n";
+            else if (c == '\r') o += "\\r";
+            else if (c == '\t') o += "\\t";
+            else if (static_cast<unsigned char>(c) >= 32) o.push_back(c);
+        }
+        return o;
+    };
+    auto url_decode = [](const std::string& s) {
+        std::string o;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '+') {
+                o.push_back(' ');
+            } else if (s[i] == '%' && i + 2 < s.size()) {
+                auto hex = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                    return -1;
+                };
+                int hi = hex(s[i + 1]), lo = hex(s[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    o.push_back(static_cast<char>((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+                o.push_back(s[i]);
+            } else {
+                o.push_back(s[i]);
+            }
+        }
+        return o;
+    };
+    auto parse_query = [&](const std::string& qs) {
+        std::map<std::string, std::string> m;
+        size_t pos = 0;
+        while (pos < qs.size()) {
+            size_t amp = qs.find('&', pos);
+            std::string part = (amp == std::string::npos) ? qs.substr(pos) : qs.substr(pos, amp - pos);
+            size_t eq = part.find('=');
+            if (eq != std::string::npos) {
+                m[url_decode(part.substr(0, eq))] = url_decode(part.substr(eq + 1));
+            } else if (!part.empty()) {
+                m[url_decode(part)] = "";
+            }
+            if (amp == std::string::npos) break;
+            pos = amp + 1;
+        }
+        return m;
+    };
+    auto parse_slot_idx = [](const std::string& s) -> int {
+        if (s.size() == 1) {
+            if (s[0] >= 'a' && s[0] <= 'j') return s[0] - 'a';
+            if (s[0] >= 'A' && s[0] <= 'J') return s[0] - 'A';
+        }
+        try { return std::stoi(s); } catch (...) { return -1; }
+    };
+
+    std::string target_url;
+    if (req.rfind("GET ", 0) == 0) {
+        size_t sp = req.find(' ', 4);
+        if (sp != std::string::npos) target_url = req.substr(4, sp - 4);
+    }
+    std::string path_part = target_url;
+    std::string query_part;
+    if (auto qpos = target_url.find('?'); qpos != std::string::npos) {
+        path_part = target_url.substr(0, qpos);
+        query_part = target_url.substr(qpos + 1);
+    }
+    auto qparams = parse_query(query_part);
+
+    std::string body;
+    std::string ctype = "text/html; charset=utf-8";
+    if (path_part == "/api/diagnostics") {
+        body = engine_.diagnostics_json();
+        ctype = "application/json; charset=utf-8";
+    } else if (path_part == "/api/tracks") {
+        ctype = "application/json; charset=utf-8";
+        auto trks = engine_.tracks();
+        std::ostringstream js;
+        js << "{\"count\":" << trks.size() << ",\"tracks\":[";
+        for (size_t i = 0; i < trks.size(); ++i) {
+            if (i) js << ",";
+            const auto& t = trks[i];
+            js << "{\"index\":" << t.index
+               << ",\"name\":\"" << json_esc(t.name) << "\""
+               << ",\"guid\":\"" << json_esc(t.key.guid) << "\""
+               << ",\"fader_norm\":" << t.fader_norm
+               << ",\"fader_text\":\"" << json_esc(t.fader_text) << "\""
+               << ",\"mute\":" << (t.mute ? "true" : "false")
+               << ",\"solo\":" << (t.solo ? "true" : "false")
+               << ",\"selected\":" << (t.selected ? "true" : "false")
+               << ",\"rec_arm\":" << (t.rec_arm ? "true" : "false")
+               << ",\"automation_mode\":\"" << json_esc(t.automation_mode) << "\"}";
+        }
+        js << "]}";
+        body = js.str();
+    } else if (path_part == "/api/commands") {
+        ctype = "application/json; charset=utf-8";
+        bool force = (qparams.count("refresh") && qparams["refresh"] == "1");
+        auto cmds = engine_.list_commands(force);
+        std::string filter = qparams.count("q") ? qparams["q"] : "";
+        std::string low_f = filter;
+        std::transform(low_f.begin(), low_f.end(), low_f.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::ostringstream js;
+        js << "{\"total\":" << cmds.size() << ",\"matches\":[";
+        size_t emitted = 0;
+        for (const auto& c : cmds) {
+            if (!low_f.empty()) {
+                std::string lp = c.path;
+                std::transform(lp.begin(), lp.end(), lp.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                if (lp.find(low_f) == std::string::npos) continue;
+            }
+            if (emitted >= 50 && low_f.empty()) break;
+            if (emitted++) js << ",";
+            js << "{\"path\":\"" << json_esc(c.path) << "\",\"hid\":" << c.handle_id << "}";
+        }
+        js << "]}";
+        body = js.str();
+    } else if (path_part == "/api/exec") {
+        ctype = "application/json; charset=utf-8";
+        auto r = engine_.execute_command(qparams["q"]);
+        std::ostringstream js;
+        js << "{\"ok\":" << (r.ok ? "true" : "false")
+           << ",\"status\":\"" << json_esc(r.status) << "\""
+           << ",\"command\":\"" << json_esc(r.plugin_name) << "\"}";
+        body = js.str();
+    } else if (path_part.rfind("/api/track/", 0) == 0) {
+        ctype = "application/json; charset=utf-8";
+        std::string rest = path_part.substr(11);
+        size_t s1 = rest.find('/');
+        int tidx = -1;
+        std::string sub;
+        if (s1 != std::string::npos) {
+            try { tidx = std::stoi(rest.substr(0, s1)); } catch (...) {}
+            sub = rest.substr(s1 + 1);
+        }
+        auto trks = engine_.tracks();
+        if (tidx < 0 || static_cast<size_t>(tidx) >= trks.size()) {
+            body = "{\"ok\":false,\"status\":\"invalid_track_index\"}";
+        } else {
+            const auto& tk = trks[static_cast<size_t>(tidx)].key;
+            std::ostringstream js;
+            if (sub == "auto_mode") {
+                if (qparams.count("set")) {
+                    auto r = engine_.set_automation_mode(tk, qparams["set"]);
+                    js << "{\"ok\":" << (r.ok ? "true" : "false")
+                       << ",\"status\":\"" << json_esc(r.status) << "\""
+                       << ",\"readback_index\":" << r.readback_index
+                       << ",\"readback_label\":\"" << json_esc(r.readback_label) << "\"}";
+                } else {
+                    auto m = engine_.read_automation_mode(tk);
+                    js << "{\"ok\":" << (m.has_value() ? "true" : "false")
+                       << ",\"mode\":\"" << json_esc(m.value_or("")) << "\"}";
+                }
+            } else if (sub == "pan") {
+                auto params = engine_.get_pan_params(tk);
+                js << "{\"count\":" << params.size() << ",\"params\":[";
+                for (size_t i = 0; i < params.size(); ++i) {
+                    if (i) js << ",";
+                    js << "{\"index\":" << params[i].index
+                       << ",\"name\":\"" << json_esc(params[i].name) << "\""
+                       << ",\"display\":\"" << json_esc(params[i].display) << "\""
+                       << ",\"raw_int\":" << params[i].raw_int << "}";
+                }
+                js << "]}";
+            } else if (sub == "plugins") {
+                auto plugs = engine_.list_track_plugins(tk);
+                js << "{\"count\":" << plugs.size() << ",\"plugins\":[";
+                for (size_t i = 0; i < plugs.size(); ++i) {
+                    if (i) js << ",";
+                    js << "{\"slot_index\":" << plugs[i].slot_index
+                       << ",\"slot_letter\":\"" << plugs[i].slot_letter << "\""
+                       << ",\"plugin_name\":\"" << json_esc(plugs[i].plugin_name) << "\""
+                       << ",\"inactive\":" << (plugs[i].inactive ? "true" : "false")
+                       << ",\"aax_fourcc\":\"" << json_esc(plugs[i].aax_fourcc) << "\"}";
+                }
+                js << "]}";
+            } else if (sub.rfind("plugin/", 0) == 0) {
+                std::string prest = sub.substr(7);
+                size_t ps = prest.find('/');
+                int slot_i = (ps != std::string::npos) ? parse_slot_idx(prest.substr(0, ps)) : -1;
+                std::string pact = (ps != std::string::npos) ? prest.substr(ps + 1) : "";
+                if (slot_i < 0 || slot_i > 9) {
+                    js << "{\"ok\":false,\"status\":\"invalid_slot\"}";
+                } else if (pact == "params") {
+                    auto params = engine_.get_plugin_parameters(tk, static_cast<uint32_t>(slot_i));
+                    js << "{\"count\":" << params.size() << ",\"params\":[";
+                    for (size_t i = 0; i < params.size(); ++i) {
+                        if (i) js << ",";
+                        js << "{\"index\":" << params[i].index
+                           << ",\"name\":\"" << json_esc(params[i].name) << "\""
+                           << ",\"display\":\"" << json_esc(params[i].display) << "\""
+                           << ",\"tsil_id\":" << params[i].tsil_id << "}";
+                    }
+                    js << "]}";
+                } else if (pact == "param") {
+                    int delta = 0;
+                    try { delta = std::stoi(qparams["delta"]); } catch (...) {}
+                    auto r = engine_.set_plugin_param_delta(tk, static_cast<uint32_t>(slot_i), qparams["name"], delta);
+                    js << "{\"ok\":" << (r.ok ? "true" : "false")
+                       << ",\"status\":\"" << json_esc(r.status) << "\""
+                       << ",\"parameter\":\"" << json_esc(r.plugin_name) << "\""
+                       << ",\"before\":\"" << json_esc(r.before_display) << "\""
+                       << ",\"after\":\"" << json_esc(r.after_display) << "\"}";
+                } else if (pact == "bypass") {
+                    auto r = engine_.toggle_plugin_bypass(tk, static_cast<uint32_t>(slot_i));
+                    js << "{\"ok\":" << (r.ok ? "true" : "false")
+                       << ",\"status\":\"" << json_esc(r.status) << "\""
+                       << ",\"plugin_name\":\"" << json_esc(r.plugin_name) << "\""
+                       << ",\"detail\":\"" << json_esc(r.detail) << "\""
+                       << ",\"bypassed_protocol\":"
+                       << (r.bypassed_protocol.has_value() ? (*r.bypassed_protocol ? "true" : "false") : "null") << "}";
+                } else if (pact == "window") {
+                    bool open = (!qparams.count("open") || qparams["open"] != "0");
+                    auto r = engine_.set_plugin_window(tk, static_cast<uint32_t>(slot_i), open);
+                    js << "{\"ok\":" << (r.ok ? "true" : "false")
+                       << ",\"status\":\"" << json_esc(r.status) << "\""
+                       << ",\"plugin_name\":\"" << json_esc(r.plugin_name) << "\"}";
+                } else if (pact == "catalog") {
+                    bool mm = (qparams.count("multi_mono") && qparams["multi_mono"] == "1");
+                    auto c = engine_.list_plugin_catalog(tk, static_cast<uint32_t>(slot_i), qparams["cat"], mm);
+                    js << "{\"branch\":\"" << json_esc(c.branch) << "\",\"matched_category\":\""
+                       << json_esc(c.matched_category) << "\",\"categories\":[";
+                    for (size_t i = 0; i < c.categories.size(); ++i) {
+                        if (i) js << ",";
+                        js << "\"" << json_esc(c.categories[i]) << "\"";
+                    }
+                    js << "],\"plugins\":[";
+                    for (size_t i = 0; i < c.plugins.size(); ++i) {
+                        if (i) js << ",";
+                        js << "\"" << json_esc(c.plugins[i]) << "\"";
+                    }
+                    js << "]}";
+                } else if (pact == "mount") {
+                    bool mm = (qparams.count("multi_mono") && qparams["multi_mono"] == "1");
+                    auto r = engine_.mount_plugin(tk, static_cast<uint32_t>(slot_i), qparams["name"], qparams["cat"], mm);
+                    js << "{\"ok\":" << (r.ok ? "true" : "false")
+                       << ",\"status\":\"" << json_esc(r.status) << "\""
+                       << ",\"plugin_name\":\"" << json_esc(r.plugin_name) << "\""
+                       << ",\"category\":\"" << json_esc(r.detail) << "\"}";
+                } else {
+                    js << "{\"ok\":false,\"status\":\"unknown_plugin_action\"}";
+                }
+            } else if (sub == "sends") {
+                auto sends = engine_.list_track_sends(tk);
+                js << "{\"count\":" << sends.size() << ",\"sends\":[";
+                for (size_t i = 0; i < sends.size(); ++i) {
+                    if (i) js << ",";
+                    js << "{\"slot_index\":" << sends[i].slot_index
+                       << ",\"slot_letter\":\"" << sends[i].slot_letter << "\""
+                       << ",\"destination\":\"" << json_esc(sends[i].destination) << "\""
+                       << ",\"label\":\"" << json_esc(sends[i].label) << "\"}";
+                }
+                js << "]}";
+            } else if (sub == "io_options") {
+                std::string tgt = qparams.count("target") ? qparams["target"] : "output";
+                int slot_i = qparams.count("slot") ? std::max(0, parse_slot_idx(qparams["slot"])) : 0;
+                auto opts = engine_.list_io_assign_options(tk, tgt, static_cast<uint32_t>(slot_i));
+                js << "{\"physical\":[";
+                for (size_t i = 0; i < opts.physical.size(); ++i) {
+                    if (i) js << ",";
+                    js << "\"" << json_esc(opts.physical[i]) << "\"";
+                }
+                js << "],\"buses\":[";
+                for (size_t i = 0; i < opts.buses.size(); ++i) {
+                    if (i) js << ",";
+                    js << "\"" << json_esc(opts.buses[i]) << "\"";
+                }
+                js << "]}";
+            } else if (sub == "route") {
+                std::string tgt = qparams.count("target") ? qparams["target"] : "send";
+                int slot_i = qparams.count("slot") ? std::max(0, parse_slot_idx(qparams["slot"])) : 0;
+                int delta = 1;
+                if (qparams.count("delta")) { try { delta = std::stoi(qparams["delta"]); } catch (...) {} }
+                auto r = engine_.assign_io_or_send(tk, tgt, qparams["cat"], delta, static_cast<uint32_t>(slot_i));
+                js << "{\"ok\":" << (r.ok ? "true" : "false")
+                   << ",\"status\":\"" << json_esc(r.status) << "\""
+                   << ",\"category\":\"" << json_esc(r.category) << "\""
+                   << ",\"after_destination\":\""
+                   << json_esc(r.after_send.has_value() ? r.after_send->destination : "") << "\"}";
+            } else if (sub.rfind("send/", 0) == 0) {
+                std::string srest = sub.substr(5);
+                size_t ss = srest.find('/');
+                int slot_i = (ss != std::string::npos) ? parse_slot_idx(srest.substr(0, ss)) : -1;
+                std::string sact = (ss != std::string::npos) ? srest.substr(ss + 1) : "";
+                if (slot_i >= 0 && slot_i <= 9 && sact == "level") {
+                    int delta = 0;
+                    try { delta = std::stoi(qparams["delta"]); } catch (...) {}
+                    auto r = engine_.set_send_level_delta(tk, static_cast<uint32_t>(slot_i), delta);
+                    js << "{\"ok\":" << (r.ok ? "true" : "false")
+                       << ",\"status\":\"" << json_esc(r.status) << "\""
+                       << ",\"destination\":\"" << json_esc(r.plugin_name) << "\""
+                       << ",\"after\":\"" << json_esc(r.after_display) << "\"}";
+                } else {
+                    js << "{\"ok\":false,\"status\":\"invalid_send_action\"}";
+                }
+            } else {
+                js << "{\"ok\":false,\"status\":\"unknown_track_endpoint\"}";
+            }
+            body = js.str();
+        }
+    } else {
+        std::ifstream ifs(web_dir_ / "index.html");
+        if (ifs) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            body = ss.str();
+        } else {
+            body = "<h1>opendof-bridge running</h1><p>web-test/index.html not found.</p>";
+        }
+    }
+    std::ostringstream http;
+    http << "HTTP/1.1 200 OK\r\n"
+         << "Content-Type: " << ctype << "\r\n"
+         << "Content-Length: " << body.size() << "\r\n"
+         << "Connection: close\r\n\r\n"
+         << body;
+    std::string out = http.str();
+    send_all(fd, out.data(), out.size());
+    ::close(fd);
+}
+
+}  // namespace opendof::adapters

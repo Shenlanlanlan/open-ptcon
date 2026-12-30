@@ -1,0 +1,27 @@
+{
+  "api_version": 1,
+  "profile_id": "default_osc",
+  "routes": [
+    { "osc": "/bridge/state", "action": "HostState", "dir": "rx" },
+    { "osc": "/bank/prev", "action": "BankPrev", "dir": "tx" },
+    { "osc": "/bank/next", "action": "BankNext", "dir": "tx" },
+    { "osc": "/bank/offset", "action": "BankOffset", "dir": "both" },
+    { "osc": "/strip/{n}/name", "action": "StripName", "dir": "rx" },
+    { "osc": "/strip/{n}/color", "action": "StripColor", "dir": "rx" },
+    { "osc": "/strip/{n}/fader", "action": "Fader", "dir": "both" },
+    { "osc": "/strip/{n}/fader/text", "action": "FaderText", "dir": "rx" },
+    { "osc": "/strip/{n}/touch", "action": "FaderTouch", "dir": "tx" },
+    { "osc": "/strip/{n}/pan", "action": "Pan", "dir": "both" },
+    { "osc": "/strip/{n}/mute", "action": "Mute", "dir": "both" },
+    { "osc": "/strip/{n}/solo", "action": "Solo", "dir": "both" },
+    { "osc": "/strip/{n}/select", "action": "Select", "dir": "both" },
+    { "osc": "/strip/{n}/rec", "action": "RecordArm", "dir": "both" },
+    { "osc": "/strip/{n}/meter", "action": "MeterMain", "dir": "rx" },
+    { "osc": "/selected/pan3d/xyz", "action": "Pan3D", "dir": "both" },
+    { "osc": "/transport/play", "action": "TransportPlay", "dir": "both" },
+    { "osc": "/transport/stop", "action": "TransportStop", "dir": "both" },
+    { "osc": "/transport/record", "action": "TransportRecord", "dir": "both" },
+    { "osc": "/transport/loop", "action": "TransportLoop", "dir": "both" },
+    { "osc": "/sync", "action": "RequestSync", "dir": "tx" }
+  ]
+}

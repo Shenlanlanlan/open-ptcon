@@ -1,0 +1,47 @@
+#pragma once
+
+#include "adapters/osc_codec.hpp"
+#include "bridge/surface_bridge.hpp"
+#include "core/engine.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace opendof::adapters {
+
+// Minimal zero-dependency HTTP + RFC 6455 WebSocket server for the bare-bones Web virtual OSC mixer & diagnostics.
+class WebWsAdapter {
+public:
+    WebWsAdapter(bridge::SurfaceBridge& bridge,
+                 core::ICoreEngine& engine,
+                 uint16_t http_port,
+                 std::filesystem::path web_dir);
+    ~WebWsAdapter();
+
+    bool start();
+    void stop();
+    uint16_t bound_port() const { return bound_port_; }
+
+private:
+    void accept_loop();
+    void handle_client(int fd);
+    bool send_ws_text(int fd, const std::string& text);
+
+    bridge::SurfaceBridge& bridge_;
+    core::ICoreEngine& engine_;
+    uint16_t http_port_;
+    uint16_t bound_port_{0};
+    std::filesystem::path web_dir_;
+    int listen_fd_{-1};
+    std::atomic<bool> running_{false};
+    std::thread accept_thread_;
+    std::atomic<uint64_t> next_client_id_{1};
+    std::mutex ws_send_mu_;
+};
+
+}  // namespace opendof::adapters

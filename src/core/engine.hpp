@@ -1,0 +1,339 @@
+#pragma once
+
+#include "core/meter_engine.hpp"
+#include "core/metrics.hpp"
+#include "core/ordered_send_queue.hpp"
+#include "core/slot_allocator.hpp"
+#include "core/topology_subscription.hpp"
+#include "core/types.hpp"
+#include "core/wire.hpp"
+#include "platform/platform.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace opendof::core {
+
+struct HostFeedbackEvent {
+    enum class Kind {
+        HostStateChanged,
+        TracksUpdated,
+        FaderChanged,
+        SwitchChanged,
+        MeterChanged,
+        TransportChanged,
+        DawFocusChanged
+    } kind{Kind::HostStateChanged};
+
+    HostState host_state{HostState::WaitingProTools};
+    TrackKey track;
+    float value_norm{0.0f};
+    std::string display_text;
+    std::string switch_name;
+    bool bool_value{false};
+    MeterAvailability meter_avail{MeterAvailability::Unavailable};
+    float meter_db{-144.0f};
+    uint32_t meter_func{63};
+    int64_t event_mono_ms{0};
+};
+
+struct LiveFaderReadback {
+    bool ok{false};
+    uint16_t index{0};
+    float db{-144.0f};
+    std::string label;
+};
+
+// Abstract core engine interface consumed by surface-bridge (decoupled & IPC-ready).
+class ICoreEngine {
+public:
+    using FeedbackCb = std::function<void(const HostFeedbackEvent&)>;
+    virtual ~ICoreEngine() = default;
+
+    virtual void set_feedback_callback(FeedbackCb cb) = 0;
+    virtual HostState host_state() const = 0;
+    virtual IdentitySnapshot identity() const = 0;
+    virtual std::vector<TrackSnapshot> tracks() const = 0;
+    virtual std::string session_name() const = 0;
+
+    virtual bool acquire_strip(const TrackKey& track, const std::string& consumer_id) = 0;
+    virtual bool release_strip(const TrackKey& track, const std::string& consumer_id) = 0;
+    virtual void notify_bank_leftmost(const TrackKey& leftmost_track, uint32_t bank_width) = 0;
+
+    virtual bool begin_fader_touch(const std::string& device_id, uint64_t gesture_id,
+                                   const TrackKey& track, bool capacitive) = 0;
+    virtual bool set_fader_norm(const std::string& device_id, uint64_t gesture_id,
+                                const TrackKey& track, float norm_0_to_1) = 0;
+    virtual bool end_fader_touch(const std::string& device_id, uint64_t gesture_id,
+                                 const TrackKey& track) = 0;
+    virtual bool set_pan_norm(const std::string& device_id, uint64_t gesture_id,
+                              const TrackKey& track, float pan_neg1_to_1) = 0;
+    virtual bool set_pan_3d(const std::string& device_id, uint64_t gesture_id,
+                            const TrackKey& track, float x, float y, float z) = 0;
+    virtual bool set_track_switch(const std::string& device_id, const TrackKey& track,
+                                  const std::string& sw_name, bool on) = 0;
+    virtual bool set_transport(const std::string& device_id, const std::string& cmd, bool on) = 0;
+
+    // Advanced EUCON core features (Automation Mode, AAX Plugins, Sends/I/O, Global Commands, Pan Readback).
+    virtual std::optional<std::string> read_automation_mode(const TrackKey& track) { (void)track; return std::nullopt; }
+    virtual AutoModeResult set_automation_mode(const TrackKey& track, const std::string& mode_name_or_idx) {
+        (void)track; (void)mode_name_or_idx; return {};
+    }
+    virtual std::vector<PluginParamInfo> get_pan_params(const TrackKey& track) { (void)track; return {}; }
+    virtual std::vector<PluginSlotInfo> list_track_plugins(const TrackKey& track) { (void)track; return {}; }
+    virtual std::vector<PluginParamInfo> get_plugin_parameters(const TrackKey& track, uint32_t slot_index) {
+        (void)track; (void)slot_index; return {};
+    }
+    virtual PluginActionResult set_plugin_param_delta(const TrackKey& track, uint32_t slot_index,
+                                                      const std::string& param_name_or_idx, int32_t delta) {
+        (void)track; (void)slot_index; (void)param_name_or_idx; (void)delta; return {};
+    }
+    virtual PluginActionResult toggle_plugin_bypass(const TrackKey& track, uint32_t slot_index) {
+        (void)track; (void)slot_index; return {};
+    }
+    virtual PluginActionResult set_plugin_window(const TrackKey& track, uint32_t slot_index, bool open) {
+        (void)track; (void)slot_index; (void)open; return {};
+    }
+    virtual PluginCatalogInfo list_plugin_catalog(const TrackKey& track, uint32_t slot_index = 0,
+                                                  const std::string& category_filter = "",
+                                                  bool multi_mono = false) {
+        (void)track; (void)slot_index; (void)category_filter; (void)multi_mono; return {};
+    }
+    virtual PluginActionResult mount_plugin(const TrackKey& track, uint32_t slot_index,
+                                            const std::string& plugin_name,
+                                            const std::string& category_hint = "",
+                                            bool multi_mono = false) {
+        (void)track; (void)slot_index; (void)plugin_name; (void)category_hint; (void)multi_mono; return {};
+    }
+    virtual std::vector<SendSlotInfo> list_track_sends(const TrackKey& track) { (void)track; return {}; }
+    virtual IoAssignOptions list_io_assign_options(const TrackKey& track, const std::string& target,
+                                                   uint32_t send_slot_index = 0) {
+        (void)track; (void)target; (void)send_slot_index; return {};
+    }
+    virtual RouteAssignResult assign_io_or_send(const TrackKey& track, const std::string& target,
+                                                const std::string& category_kw, int32_t delta,
+                                                uint32_t send_slot_index = 0) {
+        (void)track; (void)target; (void)category_kw; (void)delta; (void)send_slot_index; return {};
+    }
+    virtual PluginActionResult set_send_level_delta(const TrackKey& track, uint32_t send_slot_index, int32_t delta) {
+        (void)track; (void)send_slot_index; (void)delta; return {};
+    }
+    virtual std::vector<CommandInfo> list_commands(bool force_refresh = false) { (void)force_refresh; return {}; }
+    virtual PluginActionResult execute_command(const std::string& query) { (void)query; return {}; }
+
+    virtual void on_device_disconnected(const std::string& device_id) = 0;
+    virtual void tick_timeouts(int64_t non_capacitive_touch_timeout_ms) = 0;
+    virtual std::string diagnostics_json() const = 0;
+};
+
+// Production C++20 EuDOFEngine (real local Pro Tools EuDOF/EUBM transport + dry-run mode).
+class EuDOFEngine final : public ICoreEngine {
+public:
+    EuDOFEngine(std::unique_ptr<platform::IPlatform> platform, bool dry_run = false);
+    ~EuDOFEngine() override;
+
+    bool start();
+    void stop();
+
+    // Live Pro Tools helpers (also usable directly by live verification harnesses).
+    bool refresh_tracks_live();
+    LiveFaderReadback read_fader_live_002f(const TrackKey& track);
+
+    // Handle an inbound Pro Tools callback frame (wired to live callback socket AND callable offline).
+    void handle_inbound_callback_frame(const wire::DofFrame& frame,
+                                       const std::function<bool(const std::vector<uint8_t>&)>& ack_writer);
+
+    SlotAllocator& slot_allocator() { return allocator_; }
+    MetricsCollector& metrics() { return metrics_; }
+    TopologyAndSubscriptionManager& topology() { return topology_; }
+    MeterEngine& meter_engine() { return meter_engine_; }
+    OrderedSendQueue& send_queue() { return send_queue_; }
+
+    // ICoreEngine implementation
+    void set_feedback_callback(FeedbackCb cb) override;
+    HostState host_state() const override;
+    IdentitySnapshot identity() const override;
+    std::vector<TrackSnapshot> tracks() const override;
+    std::string session_name() const override;
+
+    bool acquire_strip(const TrackKey& track, const std::string& consumer_id) override;
+    bool release_strip(const TrackKey& track, const std::string& consumer_id) override;
+    void notify_bank_leftmost(const TrackKey& leftmost_track, uint32_t bank_width) override;
+
+    bool begin_fader_touch(const std::string& device_id, uint64_t gesture_id,
+                           const TrackKey& track, bool capacitive) override;
+    bool set_fader_norm(const std::string& device_id, uint64_t gesture_id,
+                        const TrackKey& track, float norm_0_to_1) override;
+    bool end_fader_touch(const std::string& device_id, uint64_t gesture_id,
+                         const TrackKey& track) override;
+    bool set_pan_norm(const std::string& device_id, uint64_t gesture_id,
+                      const TrackKey& track, float pan_neg1_to_1) override;
+    bool set_pan_3d(const std::string& device_id, uint64_t gesture_id,
+                    const TrackKey& track, float x, float y, float z) override;
+    bool set_track_switch(const std::string& device_id, const TrackKey& track,
+                          const std::string& sw_name, bool on) override;
+    bool set_transport(const std::string& device_id, const std::string& cmd, bool on) override;
+
+    std::optional<std::string> read_automation_mode(const TrackKey& track) override;
+    AutoModeResult set_automation_mode(const TrackKey& track, const std::string& mode_name_or_idx) override;
+    std::vector<PluginParamInfo> get_pan_params(const TrackKey& track) override;
+    std::vector<PluginSlotInfo> list_track_plugins(const TrackKey& track) override;
+    std::vector<PluginParamInfo> get_plugin_parameters(const TrackKey& track, uint32_t slot_index) override;
+    PluginActionResult set_plugin_param_delta(const TrackKey& track, uint32_t slot_index,
+                                              const std::string& param_name_or_idx, int32_t delta) override;
+    PluginActionResult toggle_plugin_bypass(const TrackKey& track, uint32_t slot_index) override;
+    PluginActionResult set_plugin_window(const TrackKey& track, uint32_t slot_index, bool open) override;
+    PluginCatalogInfo list_plugin_catalog(const TrackKey& track, uint32_t slot_index = 0,
+                                          const std::string& category_filter = "",
+                                          bool multi_mono = false) override;
+    PluginActionResult mount_plugin(const TrackKey& track, uint32_t slot_index,
+                                    const std::string& plugin_name,
+                                    const std::string& category_hint = "",
+                                    bool multi_mono = false) override;
+    std::vector<SendSlotInfo> list_track_sends(const TrackKey& track) override;
+    IoAssignOptions list_io_assign_options(const TrackKey& track, const std::string& target,
+                                           uint32_t send_slot_index = 0) override;
+    RouteAssignResult assign_io_or_send(const TrackKey& track, const std::string& target,
+                                        const std::string& category_kw, int32_t delta,
+                                        uint32_t send_slot_index = 0) override;
+    PluginActionResult set_send_level_delta(const TrackKey& track, uint32_t send_slot_index, int32_t delta) override;
+    std::vector<CommandInfo> list_commands(bool force_refresh = false) override;
+    PluginActionResult execute_command(const std::string& query) override;
+
+    void on_device_disconnected(const std::string& device_id) override;
+    void tick_timeouts(int64_t non_capacitive_touch_timeout_ms) override;
+    std::string diagnostics_json() const override;
+
+private:
+    void init_dry_run_tracks();
+    void emit_feedback(const HostFeedbackEvent& ev);
+    void set_host_state(HostState s);
+    bool wire_send_tcp(const std::vector<uint8_t>& frame, std::string& err_out);
+    std::optional<wire::DofFrame> rpc_call(const std::vector<uint8_t>& req_frame,
+                                           uint32_t expect_iface, uint16_t expect_meth,
+                                           int timeout_ms = 5000);
+    bool connect_and_attach_live();
+    void teardown_live_connection();
+    void supervisor_loop();
+    void resolve_transport_commands_live(const std::vector<std::pair<uint32_t, uint32_t>>& cmd_roots);
+    void callback_server_loop(int listen_fd, uint64_t epoch);
+    void keepalive_loop(uint64_t epoch);
+    void udp_meter_loop(int udp_fd, uint64_t epoch);
+    std::optional<ControlHandle> resolve_track_control(const TrackKey& track, uint32_t p23,
+                                                       std::optional<uint32_t> pt_role = std::nullopt) const;
+    std::optional<bool> read_strip_led_live_002f(const TrackKey& track, uint32_t pt_role);
+    struct CachedPanAxes {
+        std::optional<ControlHandle> pan_primary;
+        std::optional<ControlHandle> front_rear;
+        std::optional<ControlHandle> height_z;
+        bool resolved{false};
+    };
+    CachedPanAxes resolve_pan_axes_live(const TrackKey& track);
+    std::optional<std::pair<uint32_t, uint32_t>> resolve_subblock_live(uint32_t parent_hid, uint32_t parent_gen,
+                                                                       uint32_t mode_or_slot, int retries = 10,
+                                                                       int retry_delay_ms = 100);
+    uint32_t get_subblock_param_count_live(uint32_t blk_hid, uint32_t blk_gen);
+    bool bind_subblock_params_live(uint32_t blk_hid, uint32_t blk_gen, uint32_t num_slots,
+                                   std::vector<wire::SubblockSlot0041>& slots_out,
+                                   std::vector<uint8_t>* raw_out = nullptr,
+                                   bool activate = false);
+    std::optional<wire::TsilUpdate> nudge_knob_live(uint32_t param_hid, uint32_t param_gen,
+                                                    int32_t delta, uint32_t tsil_id = 0);
+    bool confirm_assign_handle_live(const TrackKey& track, uint32_t hid, uint32_t gen);
+    std::string label_for_fader_index(uint16_t idx) const;
+    std::string format_fader_db(float norm) const;
+
+    std::unique_ptr<platform::IPlatform> platform_;
+    bool dry_run_{false};
+    std::string client_id_;
+    uint32_t our_node_id_{0x77AA1234};
+    uint32_t pt_node_id_{0};
+    uint16_t pt_port_{0};
+    std::atomic<uint32_t> wire_seq_{1};
+
+    SlotAllocator allocator_;
+    MetricsCollector metrics_;
+    TopologyAndSubscriptionManager topology_;
+    MeterEngine meter_engine_;
+    OrderedSendQueue send_queue_;
+
+    mutable std::mutex state_mu_;
+    HostState host_state_{HostState::WaitingProTools};
+    std::string session_name_;
+    std::vector<TrackSnapshot> dry_tracks_;
+    std::map<std::string, bool> transport_state_;
+    FeedbackCb feedback_cb_;
+
+    // Value table cache populated by Pro Tools 0x0007 callbacks
+    mutable std::mutex tables_mu_;
+    std::string vol_table_guid_;
+    std::vector<wire::ValueTableEntry> vol_table_;
+    std::string auto_table_guid_;
+    std::vector<wire::ValueTableEntry> auto_table_;
+
+    // Live TSIL (0x0000) parameter state cache & recent 0x0046 raw callback ring
+    mutable std::mutex tsil_mu_;
+    std::condition_variable tsil_cv_;
+    std::map<uint32_t, wire::TsilUpdate> tsil_cache_;
+    struct RawCbEvent {
+        uint32_t slot{0};
+        uint32_t prim{0};
+        uint32_t val{0};
+        int64_t mono_ms{0};
+    };
+    mutable std::mutex raw_cb_mu_;
+    std::vector<RawCbEvent> recent_cb_events_;
+
+    // Live transport handles & threads
+    std::mutex rpc_mu_;
+    std::mutex tcp_send_mu_;
+    int tcp_fd_{-1};
+    wire::DofFramer rpc_framer_;
+    std::vector<wire::DofFrame> rpc_rx_queue_;
+    std::atomic<bool> rpc_tainted_{false};
+
+    int cb_listen_fd_{-1};
+    int cb_conn_fd_{-1};
+    std::mutex cb_ready_mu_;
+    std::condition_variable cb_ready_cv_;
+    bool cb_connected_{false};
+    std::thread cb_thread_;
+    std::unique_ptr<platform::MdnsRegistration> mdns_reg_;
+
+    std::thread keepalive_thread_;
+    int udp_fd_{-1};
+    uint16_t udp_port_{0};
+    std::thread udp_thread_;
+
+    // Track meter_key lookup for fast UDP -> HostFeedbackEvent fan-out
+    mutable std::mutex live_meter_mu_;
+    std::vector<MeterKey> active_live_meters_;
+
+    // Cached Pro Tools Transport & Full Global Command handles
+    mutable std::mutex cmd_mu_;
+    std::map<std::string, ControlHandle> transport_cmds_;
+    std::vector<std::pair<uint32_t, uint32_t>> cmd_roots_;
+    std::vector<CommandInfo> all_cmds_;
+    bool all_cmds_loaded_{false};
+    std::map<TrackKey, CachedPanAxes> pan_axes_cache_;
+
+    // Async topology refresh & reconnect supervisor
+    std::atomic<bool> cb_alive_{false};
+    std::atomic<bool> refresh_requested_{false};
+    std::atomic<int64_t> last_0015_mono_ms_{0};
+    std::string last_daw_focus_pid_;
+    std::thread supervisor_thread_;
+
+    std::atomic<bool> running_{false};
+};
+
+}  // namespace opendof::core

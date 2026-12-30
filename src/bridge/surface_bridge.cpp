@@ -1,0 +1,561 @@
+#include "bridge/surface_bridge.hpp"
+
+#include <algorithm>
+#include <set>
+
+namespace opendof::bridge {
+
+void DropOldEgressBuffer::push_continuous(const std::string& slot_key, BridgeAction action) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (continuous_latest_.count(slot_key) > 0) {
+        dropped_overwritten_ += 1;
+    }
+    continuous_latest_[slot_key] = std::move(action);
+}
+
+void DropOldEgressBuffer::push_reliable(BridgeAction action) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (reliable_queue_.size() > 1024) {
+        reliable_queue_.erase(reliable_queue_.begin());
+        dropped_overwritten_ += 1;
+    }
+    reliable_queue_.push_back(std::move(action));
+}
+
+std::vector<BridgeAction> DropOldEgressBuffer::drain(size_t max_items) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<BridgeAction> out;
+    out.reserve(std::min(max_items, reliable_queue_.size() + continuous_latest_.size()));
+    while (!reliable_queue_.empty() && out.size() < max_items) {
+        out.push_back(std::move(reliable_queue_.front()));
+        reliable_queue_.erase(reliable_queue_.begin());
+    }
+    for (auto it = continuous_latest_.begin(); it != continuous_latest_.end() && out.size() < max_items; ) {
+        out.push_back(std::move(it->second));
+        it = continuous_latest_.erase(it);
+    }
+    return out;
+}
+
+uint64_t DropOldEgressBuffer::dropped_overwritten_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return dropped_overwritten_;
+}
+
+SurfaceBridge::SurfaceBridge(core::ICoreEngine& engine) : engine_(engine) {
+    engine_.set_feedback_callback([this](const core::HostFeedbackEvent& ev) { on_host_feedback(ev); });
+}
+
+void SurfaceBridge::register_device(const DeviceViewConfig& cfg, DeviceSendFn send_fn) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& slot = devices_[cfg.device_id];
+        slot.cfg = cfg;
+        slot.send_fn = std::move(send_fn);
+        sync_device_upstream_subscriptions_locked(slot);
+    }
+    send_full_snapshot(cfg.device_id);
+}
+
+void SurfaceBridge::unregister_device(const std::string& device_id) {
+    std::vector<core::TrackKey> to_release;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = devices_.find(device_id);
+        if (it == devices_.end()) return;
+        to_release = it->second.current_strip_tracks;
+        devices_.erase(it);
+    }
+    engine_.on_device_disconnected(device_id);
+    for (const auto& tk : to_release) {
+        engine_.release_strip(tk, device_id);
+    }
+}
+
+void SurfaceBridge::sync_device_upstream_subscriptions_locked(DeviceSlot& dev) {
+    auto tracks = engine_.tracks();
+    std::vector<core::TrackKey> desired;
+    const uint32_t total = static_cast<uint32_t>(tracks.size());
+    if (dev.cfg.bank_offset >= total && total > 0) {
+        dev.cfg.bank_offset = ((total - 1) / std::max<uint32_t>(1, dev.cfg.bank_size)) * dev.cfg.bank_size;
+    }
+    for (uint32_t i = 0; i < dev.cfg.bank_size; ++i) {
+        uint32_t idx = dev.cfg.bank_offset + i;
+        if (idx < total) desired.push_back(tracks[idx].key);
+    }
+
+    // Keep any gesture-locked tracks subscribed until touch finishes!
+    std::set<core::TrackKey> desired_set(desired.begin(), desired.end());
+    for (const auto& [_, locked_tk] : dev.gesture_locked_tracks) {
+        desired_set.insert(locked_tk);
+    }
+    std::set<core::TrackKey> old_set(dev.current_strip_tracks.begin(), dev.current_strip_tracks.end());
+
+    // Release old tracks FIRST so Pro Tools frees active 0x0087 meter slots BEFORE new bank tracks subscribe!
+    for (const auto& tk : old_set) {
+        if (desired_set.count(tk) == 0) engine_.release_strip(tk, dev.cfg.device_id);
+    }
+    for (const auto& tk : desired_set) {
+        if (old_set.count(tk) == 0) engine_.acquire_strip(tk, dev.cfg.device_id);
+    }
+    dev.current_strip_tracks.assign(desired_set.begin(), desired_set.end());
+
+    if (dev.cfg.bank_link_pt && !desired.empty()) {
+        engine_.notify_bank_leftmost(desired.front(), dev.cfg.bank_size);
+    }
+}
+
+std::optional<core::TrackKey> SurfaceBridge::resolve_target_locked(DeviceSlot& dev, const BridgeAction& action) {
+    // If inside an active gesture, ALWAYS bind to the gesture's original locked TrackKey!
+    if (action.gesture_id != 0) {
+        auto git = dev.gesture_locked_tracks.find(action.gesture_id);
+        if (git != dev.gesture_locked_tracks.end()) {
+            return git->second;
+        }
+    }
+    if (action.target_mode == TargetMode::TrackUid || action.target_mode == TargetMode::LockedTrack) {
+        return action.locked_track;
+    }
+    auto tracks = engine_.tracks();
+    if (action.target_mode == TargetMode::SelectedTrack) {
+        if (selected_track_.has_value()) return *selected_track_;
+        for (const auto& t : tracks) {
+            if (t.selected) return t.key;
+        }
+        if (!tracks.empty()) return tracks.front().key;
+        return std::nullopt;
+    }
+    if (action.target_mode == TargetMode::BankSlot) {
+        uint32_t idx = dev.cfg.bank_offset + action.bank_slot_index;
+        if (idx < tracks.size()) return tracks[idx].key;
+    }
+    return std::nullopt;
+}
+
+bool SurfaceBridge::handle_device_action(const BridgeAction& action) {
+    if (action.source != ActionSource::DeviceInput) return false;
+
+    if (action.param == ControlParam::RequestSync) {
+        send_full_snapshot(action.device_id);
+        return true;
+    }
+
+    if (action.param == ControlParam::BankLinkPt) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = devices_.find(action.device_id);
+            if (it == devices_.end()) return false;
+            it->second.cfg.bank_link_pt = action.bool_val;
+            if (action.bool_val) {
+                sync_device_upstream_subscriptions_locked(it->second);
+            }
+        }
+        send_full_snapshot(action.device_id);
+        return true;
+    }
+
+    if (action.param == ControlParam::BankPrev || action.param == ControlParam::BankNext ||
+        action.param == ControlParam::BankOffset) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = devices_.find(action.device_id);
+            if (it == devices_.end()) return false;
+            auto& dev = it->second;
+            const uint32_t total = static_cast<uint32_t>(engine_.tracks().size());
+            const uint32_t step = std::max<uint32_t>(1, dev.cfg.bank_size);
+            if (action.param == ControlParam::BankPrev) {
+                dev.cfg.bank_offset = (dev.cfg.bank_offset >= step) ? (dev.cfg.bank_offset - step) : 0;
+            } else if (action.param == ControlParam::BankNext) {
+                if (dev.cfg.bank_offset + step < total) dev.cfg.bank_offset += step;
+            } else {
+                dev.cfg.bank_offset = std::min<uint32_t>(static_cast<uint32_t>(std::max(0, action.int_val)),
+                                                         total > 0 ? total - 1 : 0);
+            }
+            dev.cfg.device_view_rev += 1;
+            sync_device_upstream_subscriptions_locked(dev);
+        }
+        send_full_snapshot(action.device_id);
+        return true;
+    }
+
+    if (action.param == ControlParam::TransportPlay) return engine_.set_transport(action.device_id, "play", action.bool_val);
+    if (action.param == ControlParam::TransportStop) return engine_.set_transport(action.device_id, "stop", action.bool_val);
+    if (action.param == ControlParam::TransportRecord) return engine_.set_transport(action.device_id, "record", action.bool_val);
+    if (action.param == ControlParam::TransportLoop) return engine_.set_transport(action.device_id, "loop", action.bool_val);
+    if (action.param == ControlParam::GlobalCommand) return engine_.execute_command(action.text_val).ok;
+
+    std::optional<core::TrackKey> target;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = devices_.find(action.device_id);
+        if (it == devices_.end()) return false;
+        target = resolve_target_locked(it->second, action);
+        if (!target.has_value()) return false;
+        if (action.param == ControlParam::FaderTouch && action.gesture_id != 0) {
+            if (action.bool_val) {
+                it->second.gesture_locked_tracks[action.gesture_id] = *target;
+                sync_device_upstream_subscriptions_locked(it->second);
+            } else {
+                it->second.gesture_locked_tracks.erase(action.gesture_id);
+                sync_device_upstream_subscriptions_locked(it->second);
+            }
+        }
+    }
+
+    switch (action.param) {
+        case ControlParam::FaderTouch:
+            if (action.bool_val) {
+                return engine_.begin_fader_touch(action.device_id, action.gesture_id, *target, action.capacitive_touch);
+            } else {
+                return engine_.end_fader_touch(action.device_id, action.gesture_id, *target);
+            }
+        case ControlParam::Fader: {
+            float v = action.axes.empty() ? 0.0f : action.axes[0].value;
+            return engine_.set_fader_norm(action.device_id, action.gesture_id, *target, v);
+        }
+        case ControlParam::Pan: {
+            float v = action.axes.empty() ? 0.0f : action.axes[0].value;
+            return engine_.set_pan_norm(action.device_id, action.gesture_id, *target, v);
+        }
+        case ControlParam::Pan3D: {
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            for (const auto& ax : action.axes) {
+                if (ax.axis == "x") x = ax.value;
+                else if (ax.axis == "y") y = ax.value;
+                else if (ax.axis == "z") z = ax.value;
+            }
+            return engine_.set_pan_3d(action.device_id, action.gesture_id, *target, x, y, z);
+        }
+        case ControlParam::Mute:
+            return engine_.set_track_switch(action.device_id, *target, "mute", action.bool_val);
+        case ControlParam::Solo:
+            return engine_.set_track_switch(action.device_id, *target, "solo", action.bool_val);
+        case ControlParam::Select: {
+            if (action.bool_val) {
+                std::lock_guard<std::mutex> lk(mu_);
+                selected_track_ = *target;
+            }
+            return engine_.set_track_switch(action.device_id, *target, "select", action.bool_val);
+        }
+        case ControlParam::RecordArm:
+            return engine_.set_track_switch(action.device_id, *target, "rec", action.bool_val);
+        case ControlParam::AutomationMode: {
+            std::string m = !action.text_val.empty() ? action.text_val : std::to_string(action.int_val);
+            return engine_.set_automation_mode(*target, m).ok;
+        }
+        case ControlParam::PluginBypass:
+            return engine_.toggle_plugin_bypass(*target, action.sub_slot_index).ok;
+        case ControlParam::PluginWindow:
+            return engine_.set_plugin_window(*target, action.sub_slot_index, action.bool_val).ok;
+        case ControlParam::PluginParamDelta:
+            return engine_.set_plugin_param_delta(*target, action.sub_slot_index, action.text_val, action.int_val).ok;
+        case ControlParam::SendLevelDelta:
+            return engine_.set_send_level_delta(*target, action.sub_slot_index, action.int_val).ok;
+        default:
+            return false;
+    }
+}
+
+void SurfaceBridge::send_full_snapshot(const std::string& device_id) {
+    auto tracks = engine_.tracks();
+    auto hs = engine_.host_state();
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = devices_.find(device_id);
+    if (it == devices_.end()) return;
+    auto& dev = it->second;
+
+    BridgeAction st;
+    st.device_id = device_id;
+    st.source = ActionSource::HostFeedback;
+    st.op_kind = ActionOpKind::StateNotify;
+    st.target_mode = TargetMode::BridgeSystem;
+    st.param = ControlParam::HostState;
+    st.text_val = core::host_state_name(hs);
+    dev.egress.push_reliable(std::move(st));
+
+    BridgeAction bo;
+    bo.device_id = device_id;
+    bo.source = ActionSource::HostFeedback;
+    bo.op_kind = ActionOpKind::StateNotify;
+    bo.target_mode = TargetMode::BridgeSystem;
+    bo.param = ControlParam::BankOffset;
+    bo.int_val = static_cast<int32_t>(dev.cfg.bank_offset);
+    dev.egress.push_reliable(std::move(bo));
+
+    BridgeAction bl;
+    bl.device_id = device_id;
+    bl.source = ActionSource::HostFeedback;
+    bl.op_kind = ActionOpKind::StateNotify;
+    bl.target_mode = TargetMode::BridgeSystem;
+    bl.param = ControlParam::BankLinkPt;
+    bl.bool_val = dev.cfg.bank_link_pt;
+    dev.egress.push_reliable(std::move(bl));
+
+    for (uint32_t i = 0; i < dev.cfg.bank_size; ++i) {
+        uint32_t idx = dev.cfg.bank_offset + i;
+        BridgeAction nm;
+        nm.device_id = device_id;
+        nm.source = ActionSource::HostFeedback;
+        nm.op_kind = ActionOpKind::StateNotify;
+        nm.target_mode = TargetMode::BankSlot;
+        nm.bank_slot_index = i;
+        nm.param = ControlParam::None;
+
+        if (idx < tracks.size()) {
+            const auto& t = tracks[idx];
+            auto push_strip = [&](ControlParam p, float v, bool b, const std::string& txt) {
+                BridgeAction a;
+                a.device_id = device_id;
+                a.source = ActionSource::HostFeedback;
+                a.op_kind = ActionOpKind::StateNotify;
+                a.target_mode = TargetMode::BankSlot;
+                a.bank_slot_index = i;
+                a.param = p;
+                a.axes.push_back({"v", v, true});
+                a.bool_val = b;
+                a.text_val = txt;
+                dev.egress.push_reliable(std::move(a));
+            };
+            push_strip(ControlParam::Fader, t.fader_norm, false, t.fader_text);
+            push_strip(ControlParam::Pan, t.pan_norm, false, t.name);
+            push_strip(ControlParam::Mute, 0.0f, t.mute, t.color_hex);
+            push_strip(ControlParam::Solo, 0.0f, t.solo, "");
+            push_strip(ControlParam::Select, 0.0f, t.selected, "");
+            push_strip(ControlParam::RecordArm, 0.0f, t.rec_arm, "");
+        } else {
+            // Clear unused strip slots cleanly (e.g. partial last bank page)
+            auto push_empty = [&](ControlParam p, float v, bool b, const std::string& txt) {
+                BridgeAction a;
+                a.device_id = device_id;
+                a.source = ActionSource::HostFeedback;
+                a.op_kind = ActionOpKind::StateNotify;
+                a.target_mode = TargetMode::BankSlot;
+                a.bank_slot_index = i;
+                a.param = p;
+                a.axes.push_back({"v", v, false});
+                a.bool_val = b;
+                a.text_val = txt;
+                a.meter_avail = core::MeterAvailability::Unavailable;
+                dev.egress.push_reliable(std::move(a));
+            };
+            push_empty(ControlParam::Fader, 0.0f, false, "");
+            push_empty(ControlParam::Pan, 0.0f, false, "");
+            push_empty(ControlParam::Mute, 0.0f, false, "#333333");
+            push_empty(ControlParam::Solo, 0.0f, false, "");
+            push_empty(ControlParam::Select, 0.0f, false, "");
+            push_empty(ControlParam::RecordArm, 0.0f, false, "");
+            push_empty(ControlParam::MeterMain, -1.0f, false, "");
+        }
+    }
+    egress_dirty_ = true;
+    egress_cv_.notify_one();
+}
+
+void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
+    if (ev.kind == core::HostFeedbackEvent::Kind::TracksUpdated) {
+        std::vector<std::string> dev_ids;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& [dev_id, dev] : devices_) {
+                sync_device_upstream_subscriptions_locked(dev);
+                dev.cfg.device_view_rev += 1;
+                dev_ids.push_back(dev_id);
+            }
+        }
+        for (const auto& id : dev_ids) {
+            send_full_snapshot(id);
+        }
+        return;
+    }
+
+    if (ev.kind == core::HostFeedbackEvent::Kind::DawFocusChanged) {
+        auto tracks = engine_.tracks();
+        int focused_idx = -1;
+        for (size_t i = 0; i < tracks.size(); ++i) {
+            if (tracks[i].key == ev.track) { focused_idx = static_cast<int>(i); break; }
+        }
+        if (focused_idx < 0) return;
+        std::vector<std::string> moved_devs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& [dev_id, dev] : devices_) {
+                if (!dev.cfg.bank_link_pt || !dev.gesture_locked_tracks.empty()) continue;
+                uint32_t step = std::max<uint32_t>(1, dev.cfg.bank_size);
+                uint32_t u_idx = static_cast<uint32_t>(focused_idx);
+                if (u_idx < dev.cfg.bank_offset || u_idx >= dev.cfg.bank_offset + step) {
+                    dev.cfg.bank_offset = (u_idx / step) * step;
+                    dev.cfg.device_view_rev += 1;
+                    sync_device_upstream_subscriptions_locked(dev);
+                    moved_devs.push_back(dev_id);
+                }
+            }
+        }
+        for (const auto& id : moved_devs) {
+            send_full_snapshot(id);
+        }
+        return;
+    }
+
+    auto tracks = engine_.tracks();
+    bool pushed = false;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    for (auto& [dev_id, dev] : devices_) {
+        if (ev.kind == core::HostFeedbackEvent::Kind::HostStateChanged) {
+            BridgeAction a;
+            a.device_id = dev_id;
+            a.source = ActionSource::HostFeedback;
+            a.op_kind = ActionOpKind::StateNotify;
+            a.target_mode = TargetMode::BridgeSystem;
+            a.param = ControlParam::HostState;
+            a.text_val = core::host_state_name(ev.host_state);
+            a.timestamp_ms = ev.event_mono_ms;
+            dev.egress.push_reliable(std::move(a));
+            pushed = true;
+            continue;
+        }
+        if (ev.kind == core::HostFeedbackEvent::Kind::TransportChanged) {
+            BridgeAction a;
+            a.device_id = dev_id;
+            a.source = ActionSource::HostFeedback;
+            a.op_kind = ActionOpKind::StateNotify;
+            a.target_mode = TargetMode::GlobalTransport;
+            a.bool_val = ev.bool_value;
+            if (ev.switch_name == "play") a.param = ControlParam::TransportPlay;
+            else if (ev.switch_name == "stop") a.param = ControlParam::TransportStop;
+            else if (ev.switch_name == "record") a.param = ControlParam::TransportRecord;
+            else if (ev.switch_name == "loop") a.param = ControlParam::TransportLoop;
+            a.timestamp_ms = ev.event_mono_ms;
+            dev.egress.push_reliable(std::move(a));
+            pushed = true;
+            continue;
+        }
+
+        // Map TrackKey to this device's current Bank view!
+        for (uint32_t i = 0; i < dev.cfg.bank_size; ++i) {
+            uint32_t idx = dev.cfg.bank_offset + i;
+            if (idx >= tracks.size() || !(tracks[idx].key == ev.track)) continue;
+
+            if (ev.kind == core::HostFeedbackEvent::Kind::FaderChanged) {
+                // Touch guard: do not echo fader position back to a device actively holding that track!
+                bool holding_this = false;
+                for (const auto& [_, locked] : dev.gesture_locked_tracks) {
+                    if (locked == ev.track) { holding_this = true; break; }
+                }
+                if (holding_this) continue;
+
+                BridgeAction a;
+                a.device_id = dev_id;
+                a.source = ActionSource::HostFeedback;
+                a.op_kind = ActionOpKind::StateNotify;
+                a.target_mode = TargetMode::BankSlot;
+                a.bank_slot_index = i;
+                a.param = ControlParam::Fader;
+                a.axes.push_back({"v", ev.value_norm, true});
+                a.text_val = ev.display_text;
+                a.timestamp_ms = ev.event_mono_ms;
+                dev.egress.push_continuous("fader:" + std::to_string(i), std::move(a));
+                pushed = true;
+            } else if (ev.kind == core::HostFeedbackEvent::Kind::MeterChanged && dev.cfg.subscribe_meters) {
+                std::string mkey = "meter:" + std::to_string(i) + ":" + std::to_string(ev.meter_func);
+                if (dev.cfg.meter_min_interval_ms > 0 && ev.event_mono_ms > 0) {
+                    auto lit = dev.last_meter_push_ms.find(mkey);
+                    if (lit != dev.last_meter_push_ms.end() &&
+                        (ev.event_mono_ms - lit->second) < dev.cfg.meter_min_interval_ms) {
+                        continue;  // Rate-limited to device meter FPS (e.g. ~30 FPS)!
+                    }
+                    dev.last_meter_push_ms[mkey] = ev.event_mono_ms;
+                }
+                BridgeAction a;
+                a.device_id = dev_id;
+                a.source = ActionSource::HostFeedback;
+                a.op_kind = ActionOpKind::StateNotify;
+                a.target_mode = TargetMode::BankSlot;
+                a.bank_slot_index = i;
+                a.param = (ev.meter_func == 73) ? ControlParam::MeterGR : ControlParam::MeterMain;
+                a.meter_avail = ev.meter_avail;
+                float norm = std::clamp((ev.meter_db + 60.0f) / 60.0f, 0.0f, 1.0f);
+                a.axes.push_back({"v", norm, ev.meter_avail != core::MeterAvailability::Unavailable});
+                a.timestamp_ms = ev.event_mono_ms;
+                dev.egress.push_continuous(mkey, std::move(a));
+                pushed = true;
+            } else if (ev.kind == core::HostFeedbackEvent::Kind::SwitchChanged) {
+                BridgeAction a;
+                a.device_id = dev_id;
+                a.source = ActionSource::HostFeedback;
+                a.op_kind = ActionOpKind::StateNotify;
+                a.target_mode = TargetMode::BankSlot;
+                a.bank_slot_index = i;
+                a.bool_val = ev.bool_value;
+                if (ev.switch_name == "mute") a.param = ControlParam::Mute;
+                else if (ev.switch_name == "solo") a.param = ControlParam::Solo;
+                else if (ev.switch_name == "select") a.param = ControlParam::Select;
+                else if (ev.switch_name == "rec") a.param = ControlParam::RecordArm;
+                a.timestamp_ms = ev.event_mono_ms;
+                dev.egress.push_reliable(std::move(a));
+                pushed = true;
+            }
+        }
+    }
+    if (pushed) {
+        egress_dirty_ = true;
+        egress_cv_.notify_one();
+    }
+}
+
+void SurfaceBridge::flush_egress() {
+    std::vector<std::pair<DeviceSendFn, std::vector<BridgeAction>>> batches;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        egress_dirty_ = false;
+        for (auto& [_, dev] : devices_) {
+            if (!dev.send_fn) continue;
+            auto items = dev.egress.drain();
+            if (!items.empty()) {
+                batches.emplace_back(dev.send_fn, std::move(items));
+            }
+        }
+    }
+    for (const auto& [fn, items] : batches) {
+        for (const auto& a : items) fn(a);
+    }
+}
+
+void SurfaceBridge::wait_and_flush_egress(int max_wait_ms) {
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        egress_cv_.wait_for(lk, std::chrono::milliseconds(max_wait_ms), [&]() { return egress_dirty_; });
+    }
+    flush_egress();
+}
+
+void SurfaceBridge::wake_egress() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        egress_dirty_ = true;
+    }
+    egress_cv_.notify_all();
+}
+
+DeviceViewConfig SurfaceBridge::get_device_view(const std::string& device_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = devices_.find(device_id);
+    if (it == devices_.end()) return {};
+    return it->second.cfg;
+}
+
+size_t SurfaceBridge::device_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return devices_.size();
+}
+
+uint64_t SurfaceBridge::total_dropped_backpressure() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t sum = 0;
+    for (const auto& [_, dev] : devices_) {
+        sum += dev.egress.dropped_overwritten_count();
+    }
+    return sum;
+}
+
+}  // namespace opendof::bridge
