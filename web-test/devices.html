@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>open-ptcon 多设备协同与 Profile 管理</title>
+<style>
+  :root {
+    --bg: #13161b;
+    --chassis: #1c212a;
+    --panel: #232934;
+    --well: #0f1319;
+    --border: #323b4b;
+    --text: #e6ebf2;
+    --muted: #8a97aa;
+    --cyan: #38bdf8;
+    --amber: #f59e0b;
+    --green: #34d399;
+    --red: #f87171;
+    --btn: #2a3240;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", monospace;
+    background: var(--bg); color: var(--text); margin: 0; padding: 10px;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    background: var(--chassis); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 10px; font-size: 12px;
+  }
+  .pill {
+    padding: 2px 8px; border-radius: 999px; background: var(--well);
+    border: 1px solid var(--border); font-size: 10.5px; color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill.ok { color: var(--green); border-color: rgba(52,211,153,0.45); }
+  .pill.cyan { color: var(--cyan); border-color: rgba(56,189,248,0.45); }
+  .pill.amber { color: var(--amber); border-color: rgba(245,158,11,0.45); }
+  button, select, input {
+    background: var(--btn); color: var(--text); border: 1px solid var(--border);
+    border-radius: 4px; padding: 4px 8px; font-size: 11px;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--cyan); }
+  button.primary { background: #155e75; border-color: var(--cyan); color: #e0f2fe; }
+  button.danger { background: #7f1d1d; border-color: #ef4444; color: #fee2e2; }
+  a { text-decoration: none; }
+
+  .card {
+    background: var(--chassis); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 12px;
+  }
+  .card-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 8px; gap: 8px; flex-wrap: wrap;
+  }
+  .card-hdr h2 { margin: 0; font-size: 13px; color: #f1f5f9; }
+  .hint { font-size: 11px; color: var(--muted); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 11px; }
+  th, td {
+    text-align: left; padding: 6px 6px; border-bottom: 1px solid rgba(148,163,184,0.14);
+    vertical-align: middle;
+  }
+  th { color: var(--muted); font-weight: 600; font-size: 10.5px; }
+  .num-in { width: 52px; }
+  .grp-in { width: 74px; }
+
+  .prof-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px;
+  }
+  .prof-item {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; font-size: 11px;
+  }
+  .prof-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .prof-name { font-weight: 700; color: #f8fafc; font-size: 12px; }
+  .prof-desc { color: var(--muted); font-size: 10.5px; line-height: 1.4; }
+  .route-list {
+    background: var(--well); border: 1px solid var(--border); border-radius: 4px;
+    padding: 5px 7px; max-height: 110px; overflow-y: auto;
+    font-family: ui-monospace, monospace; font-size: 10px; color: #cbd5e1;
+    display: none;
+  }
+  .route-list.open { display: block; }
+
+  .import-box { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 8px; }
+  textarea {
+    width: 100%; min-height: 145px; background: var(--well); color: #dbeafe;
+    border: 1px solid var(--border); border-radius: 5px; padding: 8px;
+    font-family: ui-monospace, monospace; font-size: 11px; resize: vertical;
+  }
+  .toast {
+    display: none; padding: 6px 10px; border-radius: 5px; font-size: 11px;
+  }
+  .toast.ok { display: block; background: rgba(52,211,153,0.14); border: 1px solid var(--green); color: #a7f3d0; }
+  .toast.err { display: block; background: rgba(248,113,113,0.14); border: 1px solid var(--red); color: #fecaca; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <a href="/"><button>← 调音台</button></a>
+    <a href="/panner"><button>🎛️ 环绕声声像器</button></a>
+    <strong>多设备协同 &amp; Profile 插件管理</strong>
+    <span class="pill ok" id="diagPill">loading...</span>
+    <button onclick="refreshAll()" style="margin-left:auto">刷新全部</button>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <!-- Connected Devices & Multi-Device Cooperation Modes -->
+  <div class="card">
+    <div class="card-hdr">
+      <div>
+        <h2>已连接控台设备（实时切换协同模式与 Profile）</h2>
+        <div class="hint">支持：独立翻页 / 连体并机（多台拼成一台宽控台，按 Order 顺序首尾衔接）/ 镜像同页 / 跟随选中轨</div>
+      </div>
+      <span class="pill cyan" id="devCount">0 台设备</span>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>设备 ID</th>
+            <th>通道</th>
+            <th>当前轨段</th>
+            <th>绑定 Profile</th>
+            <th>协同模式</th>
+            <th>分组 / 序号</th>
+            <th>宽度</th>
+            <th>Link PT</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="devBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Installed Profiles -->
+  <div class="card">
+    <div class="card-hdr">
+      <div>
+        <h2>已安装设备 Profile（Tier-1 声明式映射包）</h2>
+        <div class="hint">无需重新编译，放入 <code>profiles/&lt;id&gt;/</code> 或在下方直接导入 JSON 即可接入第三方 / DIY OSC 控台</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <span class="pill amber" id="profCount">0 个 Profile</span>
+        <button onclick="reloadProfiles()">重新扫描 profiles/</button>
+      </div>
+    </div>
+    <div class="prof-grid" id="profGrid"></div>
+  </div>
+
+  <!-- Plugin-style Profile Importer -->
+  <div class="card">
+    <div class="card-hdr">
+      <div>
+        <h2>导入新设备 Profile（插件式安装）</h2>
+        <div class="hint">支持单文件 JSON（含 <code>id</code>、<code>name</code>、<code>routes</code>）或 <code>{"manifest":{...},"mapping":{...}}</code> 打包格式</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <input type="file" id="jsonFile" accept=".json,application/json" onchange="loadFileIntoBox(this)" />
+        <button onclick="fillSampleProfile()">填入 DIY 示例模板</button>
+        <button class="primary" onclick="importProfile()">验证并安装 Profile</button>
+      </div>
+    </div>
+    <div class="import-box">
+      <textarea id="importJson" placeholder="在此粘贴设备 Profile JSON，或点击上方选择 .json 文件 / 填入示例模板..."></textarea>
+    </div>
+  </div>
+</div>
+
+<script>
+let profiles = [];
+let devices = [];
+
+function showToast(ok, msg) {
+  const el = document.getElementById('toast');
+  el.className = ok ? 'toast ok' : 'toast err';
+  el.textContent = (ok ? '✓ ' : '✗ ') + msg;
+}
+
+async function fetchDiag() {
+  try {
+    const r = await fetch('/api/diagnostics');
+    const j = await r.json();
+    document.getElementById('diagPill').textContent =
+      `LAN ${j.lan_ip} | ${j.host_state} | ${j.dry_run ? 'DRY-RUN' : 'LIVE PT'}`;
+  } catch (_) {}
+}
+
+async function loadProfiles() {
+  const r = await fetch('/api/profiles');
+  const j = await r.json();
+  profiles = j.profiles || [];
+  document.getElementById('profCount').textContent = `${profiles.length} 个 Profile`;
+  const grid = document.getElementById('profGrid');
+  grid.innerHTML = '';
+
+  profiles.forEach((p) => {
+    const div = document.createElement('div');
+    div.className = 'prof-item';
+    const routesTxt = (p.routes || []).map((rt) =>
+      `${rt.dir.toUpperCase().padEnd(4)} ${rt.osc} -> ${rt.action}${rt.command ? ` (${rt.command})` : ''}`
+    ).join('\n');
+
+    div.innerHTML = `
+      <div class="prof-top">
+        <span class="prof-name">${p.name}</span>
+        <span class="pill ${p.builtin ? 'cyan' : 'ok'}">${p.id} v${p.version}</span>
+      </div>
+      <div class="prof-desc">${p.description || '无描述'}</div>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:10px;color:#94a3b8">
+        <span>作者: ${p.author || '-'}</span>
+        <span>·</span>
+        <span>默认宽度: ${p.default_bank_size} 轨</span>
+        <span>·</span>
+        <span>路由: ${p.route_count} 条</span>
+      </div>
+      <div style="display:flex;gap:6px;margin-top:2px">
+        <button onclick="this.parentElement.nextElementSibling.classList.toggle('open')">查看路由映射</button>
+        ${p.builtin ? '' : `<button class="danger" onclick="deleteProfile('${p.id}')">卸载</button>`}
+      </div>
+      <pre class="route-list">${routesTxt || '(使用内置全量默认 OSC 路由)'}</pre>
+    `;
+    grid.appendChild(div);
+  });
+}
+
+async function loadDevices() {
+  const r = await fetch('/api/devices');
+  const j = await r.json();
+  devices = j.devices || [];
+  document.getElementById('devCount').textContent = `${devices.length} 台设备`;
+  const tbody = document.getElementById('devBody');
+  tbody.innerHTML = '';
+
+  if (!devices.length) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td colspan="9" style="color:#8a97aa;text-align:center;padding:14px">
+      当前无已连接控台（打开 <a href="/" style="color:#38bdf8">调音台网页</a> 或手机 OSC 发送 /sync 即可自动上线）
+    </td>`;
+    tbody.appendChild(tr);
+    return;
+  }
+
+  devices.forEach((d, idx) => {
+    const tr = document.createElement('tr');
+    const startTrk = d.bank_offset + 1;
+    const endTrk = d.bank_offset + d.bank_size;
+    const profOpts = profiles.map((p) =>
+      `<option value="${p.id}" ${p.id === d.profile_id ? 'selected' : ''}>${p.id} (${p.name})</option>`
+    ).join('');
+
+    tr.innerHTML = `
+      <td><code>${d.device_id}</code></td>
+      <td><span class="pill">${d.transport}</span></td>
+      <td><span class="pill cyan">#${startTrk}–${endTrk}</span></td>
+      <td><select id="dp_${idx}">${profOpts}</select></td>
+      <td>
+        <select id="dm_${idx}">
+          <option value="independent" ${d.follow_mode === 'independent' ? 'selected' : ''}>独立 (Independent)</option>
+          <option value="linked" ${d.follow_mode === 'linked' ? 'selected' : ''}>连体并机 (LinkedBank)</option>
+          <option value="mirror" ${d.follow_mode === 'mirror' ? 'selected' : ''}>镜像同页 (Mirror)</option>
+          <option value="follow" ${d.follow_mode === 'follow' ? 'selected' : ''}>跟随选中 (Follow)</option>
+        </select>
+      </td>
+      <td>
+        <input class="grp-in" id="dg_${idx}" value="${d.bank_group || 'main'}" title="协同分组名" />
+        <input class="num-in" type="number" id="do_${idx}" value="${d.group_order}" title="连体顺序 (0=左)" />
+      </td>
+      <td><input class="num-in" type="number" min="1" max="32" id="dw_${idx}" value="${d.bank_size}" /></td>
+      <td><input type="checkbox" id="dl_${idx}" ${d.bank_link_pt ? 'checked' : ''} /></td>
+      <td><button class="primary" onclick="applyDevice(${idx})">应用</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+async function applyDevice(idx) {
+  const d = devices[idx];
+  if (!d) return;
+  const payload = {
+    device_id: d.device_id,
+    profile_id: document.getElementById(`dp_${idx}`).value,
+    follow_mode: document.getElementById(`dm_${idx}`).value,
+    bank_group: document.getElementById(`dg_${idx}`).value.trim() || 'main',
+    group_order: parseInt(document.getElementById(`do_${idx}`).value, 10) || 0,
+    bank_size: parseInt(document.getElementById(`dw_${idx}`).value, 10) || 8,
+    bank_link_pt: document.getElementById(`dl_${idx}`).checked
+  };
+  const r = await fetch('/api/device/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  const j = await r.json();
+  if (j.ok) {
+    showToast(true, `已更新 ${d.device_id}：模式=${j.device.follow_mode}，Profile=${j.device.profile_id}，轨段=#${j.device.bank_offset + 1}–${j.device.bank_offset + j.device.bank_size}`);
+    await loadDevices();
+  } else {
+    showToast(false, `更新失败：${j.error || 'unknown'}`);
+  }
+}
+
+async function reloadProfiles() {
+  const r = await fetch('/api/profiles/reload', { method: 'POST' });
+  const j = await r.json();
+  showToast(true, `重新扫描 profiles/ 完成，当前共 ${j.count} 个 Profile`);
+  await refreshAll();
+}
+
+async function deleteProfile(id) {
+  const r = await fetch(`/api/profiles/delete?id=${encodeURIComponent(id)}`, { method: 'POST' });
+  const j = await r.json();
+  if (j.ok) {
+    showToast(true, `已卸载 Profile: ${id}`);
+    await refreshAll();
+  } else {
+    showToast(false, `卸载失败: ${j.error || 'unknown'}`);
+  }
+}
+
+function loadFileIntoBox(input) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => { document.getElementById('importJson').value = String(reader.result || ''); };
+  reader.readAsText(f);
+}
+
+function fillSampleProfile() {
+  const sample = {
+    api_version: 1,
+    id: "my_diy_faderbox",
+    name: "My DIY 4-Fader + Undo Box",
+    version: "1.0.0",
+    author: "DIY User",
+    description: "Custom 4-channel ESP32 motorized fader box with hardware Undo button",
+    transport: "osc_udp",
+    fallback_default_osc: true,
+    settings: [
+      { key: "bank_size", label: "Strip Width", type: "int", default: 4, min: 1, max: 16 },
+      { key: "meter_fps", label: "Meter Max FPS", type: "int", default: 25, min: 0, max: 60 }
+    ],
+    routes: [
+      { osc: "/fader/{n}", action: "Fader", dir: "both", scale_min: 0.0, scale_max: 1.0 },
+      { osc: "/touch/{n}", action: "FaderTouch", dir: "tx" },
+      { osc: "/mute/{n}", action: "Mute", dir: "both" },
+      { osc: "/solo/{n}", action: "Solo", dir: "both" },
+      { osc: "/meter/{n}", action: "MeterMain", dir: "rx" },
+      { osc: "/btn/bank_l", action: "BankPrev", dir: "tx" },
+      { osc: "/btn/bank_r", action: "BankNext", dir: "tx" },
+      { osc: "/btn/undo", action: "GlobalCommand", dir: "tx", command: "Edit/Undo" }
+    ]
+  };
+  document.getElementById('importJson').value = JSON.stringify(sample, null, 2);
+}
+
+async function importProfile() {
+  const txt = document.getElementById('importJson').value.trim();
+  if (!txt) { showToast(false, '请先粘贴或选择 JSON Profile'); return; }
+  const r = await fetch('/api/profiles/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: txt
+  });
+  const j = await r.json();
+  if (j.ok) {
+    showToast(true, `安装成功！Profile "${j.profile_id}"（${j.route_count} 条路由）已保存到 profiles/${j.profile_id}/ 并立即生效`);
+    await refreshAll();
+  } else {
+    showToast(false, `导入失败：${j.error || 'invalid JSON'}`);
+  }
+}
+
+async function refreshAll() {
+  await fetchDiag();
+  await loadProfiles();
+  await loadDevices();
+}
+
+refreshAll();
+setInterval(fetchDiag, 3000);
+</script>
+</body>
+</html>

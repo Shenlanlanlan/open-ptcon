@@ -37,9 +37,11 @@ add_library(opendof_core STATIC
 target_include_directories(opendof_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(opendof_core PUBLIC opendof_platform Threads::Threads)
 
-# Control-surface bridge & adapters
+# Control-surface bridge, declarative Tier-1 profiles & adapters
 add_library(opendof_bridge_lib STATIC
     src/bridge/surface_bridge.cpp
+    src/profiles/mini_json.cpp
+    src/profiles/profile_registry.cpp
     src/adapters/osc_codec.cpp
     src/adapters/osc_udp_adapter.cpp
     src/adapters/web_ws_adapter.cpp
@@ -65,3 +67,5 @@ add_opendof_test(test_p0_1_topology tests/cpp/test_p0_1_topology.cpp)
 add_opendof_test(test_p0_2_metering tests/cpp/test_p0_2_metering.cpp)
 add_opendof_test(test_p0_3_write_guard tests/cpp/test_p0_3_write_guard.cpp)
 add_opendof_test(test_bridge_osc tests/cpp/test_bridge_osc.cpp)
+add_opendof_test(test_m3_profiles_multidevice tests/cpp/test_m3_profiles_multidevice.cpp)
+target_compile_definitions(test_m3_profiles_multidevice PRIVATE OPENDOF_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

@@ -2,6 +2,7 @@
 
 #include "adapters/osc_codec.hpp"
 #include "bridge/surface_bridge.hpp"
+#include "profiles/profile_registry.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -16,7 +17,11 @@ namespace opendof::adapters {
 // Non-blocking UDP OSC adapter (works directly with phone OSC apps like TouchOSC / Open Stage Control & ESP32 Wi-Fi).
 class OscUdpAdapter {
 public:
-    OscUdpAdapter(bridge::SurfaceBridge& bridge, uint16_t listen_port, uint16_t default_reply_port = 0);
+    OscUdpAdapter(bridge::SurfaceBridge& bridge,
+                  uint16_t listen_port,
+                  uint16_t default_reply_port = 0,
+                  profiles::ProfileRegistry* profiles = nullptr,
+                  std::string default_profile_id = "default_osc");
     ~OscUdpAdapter();
 
     bool start();
@@ -30,6 +35,8 @@ private:
     bridge::SurfaceBridge& bridge_;
     uint16_t listen_port_;
     uint16_t default_reply_port_;
+    profiles::ProfileRegistry* profiles_{nullptr};
+    std::string default_profile_id_{"default_osc"};
     uint16_t bound_port_{0};
     int sock_fd_{-1};
     std::atomic<bool> running_{false};

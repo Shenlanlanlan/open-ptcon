@@ -1,0 +1,24 @@
+{
+  "api_version": 1,
+  "profile_id": "touchosc_simple",
+  "routes": [
+    { "osc": "/1/fader{n}", "action": "Fader", "dir": "both", "scale_min": 0.0, "scale_max": 1.0 },
+    { "osc": "/1/fader{n}/z", "action": "FaderTouch", "dir": "tx" },
+    { "osc": "/1/rotary{n}", "action": "Pan", "dir": "both", "scale_min": 0.0, "scale_max": 1.0 },
+    { "osc": "/1/mute{n}", "action": "Mute", "dir": "both" },
+    { "osc": "/1/solo{n}", "action": "Solo", "dir": "both" },
+    { "osc": "/1/select{n}", "action": "Select", "dir": "both" },
+    { "osc": "/1/rec{n}", "action": "RecordArm", "dir": "both" },
+    { "osc": "/1/meter{n}", "action": "MeterMain", "dir": "rx" },
+    { "osc": "/1/label{n}", "action": "StripName", "dir": "rx" },
+    { "osc": "/1/db{n}", "action": "FaderText", "dir": "rx" },
+    { "osc": "/1/play", "action": "TransportPlay", "dir": "both" },
+    { "osc": "/1/stop", "action": "TransportStop", "dir": "both" },
+    { "osc": "/1/record", "action": "TransportRecord", "dir": "both" },
+    { "osc": "/1/loop", "action": "TransportLoop", "dir": "both" },
+    { "osc": "/1/bank_prev", "action": "BankPrev", "dir": "tx" },
+    { "osc": "/1/bank_next", "action": "BankNext", "dir": "tx" },
+    { "osc": "/1/undo", "action": "GlobalCommand", "dir": "tx", "command": "Edit/Undo" },
+    { "osc": "/1/sync", "action": "RequestSync", "dir": "tx" }
+  ]
+}

@@ -98,8 +98,13 @@ bool recv_exact_fd(int fd, uint8_t* dst, size_t len) {
 WebWsAdapter::WebWsAdapter(bridge::SurfaceBridge& bridge,
                            core::ICoreEngine& engine,
                            uint16_t http_port,
-                           std::filesystem::path web_dir)
-    : bridge_(bridge), engine_(engine), http_port_(http_port), web_dir_(std::move(web_dir)) {}
+                           std::filesystem::path web_dir,
+                           profiles::ProfileRegistry* profiles)
+    : bridge_(bridge),
+      engine_(engine),
+      profiles_(profiles),
+      http_port_(http_port),
+      web_dir_(std::move(web_dir)) {}
 
 WebWsAdapter::~WebWsAdapter() {
     stop();
@@ -210,9 +215,14 @@ void WebWsAdapter::handle_client(int fd) {
         const std::string dev_id = "web:" + std::to_string(next_client_id_.fetch_add(1));
         bridge::DeviceViewConfig cfg;
         cfg.device_id = dev_id;
+        cfg.transport = "web_ws";
+        cfg.profile_id = "default_osc";
         cfg.bank_size = 8;
-        bridge_.register_device(cfg, [this, fd](const bridge::BridgeAction& act) {
-            for (const auto& om : bridge_action_to_osc(act)) {
+        bridge_.register_device(cfg, [this, fd, dev_id](const bridge::BridgeAction& act) {
+            std::vector<OscMessage> msgs = profiles_
+                ? profiles_->translate_outbound(bridge_.get_device_profile(dev_id), act)
+                : bridge_action_to_osc(act);
+            for (const auto& om : msgs) {
                 send_ws_text(fd, osc_to_json(om));
             }
         });
@@ -284,8 +294,13 @@ void WebWsAdapter::handle_client(int fd) {
                                 }
                             }
                         }
-                    } else if (auto act = osc_to_bridge_action(*om, dev_id); act.has_value()) {
-                        bridge_.handle_device_action(*act);
+                    } else {
+                        auto act = profiles_
+                            ? profiles_->translate_inbound(bridge_.get_device_profile(dev_id), *om, dev_id)
+                            : osc_to_bridge_action(*om, dev_id);
+                        if (act.has_value()) {
+                            bridge_.handle_device_action(*act);
+                        }
                     }
                 }
             }
@@ -359,11 +374,40 @@ void WebWsAdapter::handle_client(int fd) {
         try { return std::stoi(s); } catch (...) { return -1; }
     };
 
+    // Parse HTTP method, URL, and full POST body (if Content-Length is present)
+    std::string method;
     std::string target_url;
-    if (req.rfind("GET ", 0) == 0) {
-        size_t sp = req.find(' ', 4);
-        if (sp != std::string::npos) target_url = req.substr(4, sp - 4);
+    size_t sp1 = req.find(' ');
+    if (sp1 != std::string::npos) {
+        method = req.substr(0, sp1);
+        size_t sp2 = req.find(' ', sp1 + 1);
+        if (sp2 != std::string::npos) target_url = req.substr(sp1 + 1, sp2 - sp1 - 1);
     }
+
+    std::string req_body;
+    size_t hdr_end = req.find("\r\n\r\n");
+    if (hdr_end != std::string::npos) {
+        req_body = req.substr(hdr_end + 4);
+        size_t content_len = 0;
+        std::string hdrs_low = req.substr(0, hdr_end);
+        for (char& c : hdrs_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        auto cl_pos = hdrs_low.find("content-length:");
+        if (cl_pos != std::string::npos) {
+            auto cl_end = hdrs_low.find("\r\n", cl_pos);
+            std::string cl_val = hdrs_low.substr(cl_pos + 15, cl_end == std::string::npos ? std::string::npos : (cl_end - (cl_pos + 15)));
+            try { content_len = static_cast<size_t>(std::stoul(cl_val)); } catch (...) { content_len = 0; }
+        }
+        constexpr size_t kMaxHttpBody = 512 * 1024;
+        content_len = std::min(content_len, kMaxHttpBody);
+        while (req_body.size() < content_len) {
+            char extra[4096];
+            size_t want = std::min(sizeof(extra), content_len - req_body.size());
+            ssize_t r = ::recv(fd, extra, want, 0);
+            if (r <= 0) break;
+            req_body.append(extra, static_cast<size_t>(r));
+        }
+    }
+
     std::string path_part = target_url;
     std::string query_part;
     if (auto qpos = target_url.find('?'); qpos != std::string::npos) {
@@ -642,6 +686,161 @@ void WebWsAdapter::handle_client(int fd) {
             }
             body = js.str();
         }
+    } else if (path_part == "/api/profiles") {
+        ctype = "application/json; charset=utf-8";
+        std::ostringstream js;
+        if (!profiles_) {
+            js << "{\"count\":0,\"profiles\":[]}";
+        } else {
+            auto profs = profiles_->list_profiles();
+            js << "{\"count\":" << profs.size() << ",\"profiles\":[";
+            for (size_t i = 0; i < profs.size(); ++i) {
+                if (i) js << ",";
+                const auto& p = profs[i];
+                js << "{\"id\":\"" << json_esc(p.id) << "\""
+                   << ",\"name\":\"" << json_esc(p.name) << "\""
+                   << ",\"version\":\"" << json_esc(p.version) << "\""
+                   << ",\"author\":\"" << json_esc(p.author) << "\""
+                   << ",\"description\":\"" << json_esc(p.description) << "\""
+                   << ",\"transport\":\"" << json_esc(p.transport) << "\""
+                   << ",\"default_bank_size\":" << p.default_bank_size
+                   << ",\"default_meter_fps\":" << p.default_meter_fps
+                   << ",\"fallback_default_osc\":" << (p.fallback_default_osc ? "true" : "false")
+                   << ",\"builtin\":" << (p.builtin ? "true" : "false")
+                   << ",\"route_count\":" << p.routes.size()
+                   << ",\"routes\":[";
+                for (size_t ri = 0; ri < p.routes.size(); ++ri) {
+                    if (ri) js << ",";
+                    const auto& rt = p.routes[ri];
+                    js << "{\"osc\":\"" << json_esc(rt.osc_pattern) << "\""
+                       << ",\"action\":\"" << json_esc(rt.action_name) << "\""
+                       << ",\"dir\":\"" << json_esc(rt.dir) << "\"";
+                    if (!rt.command.empty()) js << ",\"command\":\"" << json_esc(rt.command) << "\"";
+                    js << "}";
+                }
+                js << "]}";
+            }
+            js << "]}";
+        }
+        body = js.str();
+    } else if (path_part == "/api/profiles/import") {
+        ctype = "application/json; charset=utf-8";
+        if (!profiles_) {
+            body = "{\"ok\":false,\"error\":\"profile registry unavailable\"}";
+        } else {
+            auto r = profiles_->import_profile_json(req_body, true);
+            std::ostringstream js;
+            js << "{\"ok\":" << (r.ok ? "true" : "false")
+               << ",\"profile_id\":\"" << json_esc(r.profile_id) << "\""
+               << ",\"route_count\":" << r.route_count
+               << ",\"error\":\"" << json_esc(r.error) << "\"}";
+            body = js.str();
+        }
+    } else if (path_part == "/api/profiles/reload") {
+        ctype = "application/json; charset=utf-8";
+        if (!profiles_) {
+            body = "{\"ok\":false,\"count\":0}";
+        } else {
+            size_t cnt = profiles_->reload_from_disk();
+            body = "{\"ok\":true,\"count\":" + std::to_string(cnt) + "}";
+        }
+    } else if (path_part == "/api/profiles/delete") {
+        ctype = "application/json; charset=utf-8";
+        std::string pid = qparams.count("id") ? qparams["id"] : "";
+        if (pid.empty() && !req_body.empty()) {
+            auto pr = profiles::parse_json(req_body);
+            if (pr.ok && pr.value.is_object()) pid = pr.value.get_string("id");
+        }
+        std::string derr;
+        bool ok = profiles_ && profiles_->delete_profile(pid, &derr);
+        body = std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"error\":\"" + json_esc(derr) + "\"}";
+    } else if (path_part == "/api/devices") {
+        ctype = "application/json; charset=utf-8";
+        auto devs = bridge_.list_devices();
+        std::ostringstream js;
+        js << "{\"count\":" << devs.size() << ",\"devices\":[";
+        for (size_t i = 0; i < devs.size(); ++i) {
+            if (i) js << ",";
+            const auto& d = devs[i];
+            js << "{\"device_id\":\"" << json_esc(d.cfg.device_id) << "\""
+               << ",\"profile_id\":\"" << json_esc(d.cfg.profile_id) << "\""
+               << ",\"transport\":\"" << json_esc(d.cfg.transport) << "\""
+               << ",\"bank_size\":" << d.cfg.bank_size
+               << ",\"bank_offset\":" << d.cfg.bank_offset
+               << ",\"follow_mode\":\"" << bridge::follow_mode_name(d.cfg.follow_mode) << "\""
+               << ",\"bank_group\":\"" << json_esc(d.cfg.bank_group) << "\""
+               << ",\"group_order\":" << d.cfg.group_order
+               << ",\"bank_link_pt\":" << (d.cfg.bank_link_pt ? "true" : "false")
+               << ",\"meter_min_interval_ms\":" << d.cfg.meter_min_interval_ms
+               << ",\"dropped_backpressure\":" << d.dropped_backpressure
+               << ",\"active_gestures\":" << d.active_gestures << "}";
+        }
+        js << "]}";
+        body = js.str();
+    } else if (path_part == "/api/device/config") {
+        ctype = "application/json; charset=utf-8";
+        auto pr = profiles::parse_json(req_body);
+        if (!pr.ok || !pr.value.is_object()) {
+            body = "{\"ok\":false,\"error\":\"invalid JSON body\"}";
+        } else {
+            std::string dev_id = pr.value.get_string("device_id");
+            bridge::DeviceConfigPatch patch;
+            if (const auto* v = pr.value.get("profile_id"); v && v->is_string()) {
+                std::string pid = v->as_string();
+                if (profiles_ && !profiles_->has_profile(pid)) {
+                    body = "{\"ok\":false,\"error\":\"unknown profile_id: " + json_esc(pid) + "\"}";
+                    goto send_http;
+                }
+                patch.profile_id = pid;
+            }
+            if (const auto* v = pr.value.get("follow_mode"); v && v->is_string()) {
+                patch.follow_mode = bridge::parse_follow_mode(v->as_string());
+            }
+            if (const auto* v = pr.value.get("bank_group"); v && v->is_string()) {
+                patch.bank_group = v->as_string();
+            }
+            if (const auto* v = pr.value.get("group_order"); v && v->is_number()) {
+                patch.group_order = static_cast<int32_t>(v->as_int());
+            }
+            if (const auto* v = pr.value.get("bank_size"); v && v->is_number()) {
+                patch.bank_size = static_cast<uint32_t>(std::clamp<int64_t>(v->as_int(), 1, 64));
+            }
+            if (const auto* v = pr.value.get("bank_offset"); v && v->is_number()) {
+                patch.bank_offset = static_cast<uint32_t>(std::max<int64_t>(0, v->as_int()));
+            }
+            if (const auto* v = pr.value.get("bank_link_pt"); v && (v->is_bool() || v->is_number())) {
+                patch.bank_link_pt = v->as_bool();
+            }
+            if (const auto* v = pr.value.get("meter_fps"); v && v->is_number()) {
+                int64_t fps = std::clamp<int64_t>(v->as_int(), 0, 120);
+                patch.meter_min_interval_ms = fps > 0 ? (1000 / fps) : 0;
+            }
+            bool ok = bridge_.update_device_config(dev_id, patch);
+            if (!ok) {
+                body = "{\"ok\":false,\"error\":\"device not found\"}";
+            } else {
+                auto cfg = bridge_.get_device_view(dev_id);
+                std::ostringstream js;
+                js << "{\"ok\":true,\"device\":{\"device_id\":\"" << json_esc(cfg.device_id) << "\""
+                   << ",\"profile_id\":\"" << json_esc(cfg.profile_id) << "\""
+                   << ",\"bank_size\":" << cfg.bank_size
+                   << ",\"bank_offset\":" << cfg.bank_offset
+                   << ",\"follow_mode\":\"" << bridge::follow_mode_name(cfg.follow_mode) << "\""
+                   << ",\"bank_group\":\"" << json_esc(cfg.bank_group) << "\""
+                   << ",\"group_order\":" << cfg.group_order
+                   << ",\"bank_link_pt\":" << (cfg.bank_link_pt ? "true" : "false") << "}}";
+                body = js.str();
+            }
+        }
+    } else if (path_part == "/devices" || path_part == "/devices.html") {
+        std::ifstream ifs(web_dir_ / "devices.html");
+        if (ifs) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            body = ss.str();
+        } else {
+            body = "<h1>devices.html not found</h1>";
+        }
     } else if (path_part == "/panner" || path_part == "/panner.html") {
         std::ifstream ifs(web_dir_ / "panner.html");
         if (ifs) {
@@ -661,6 +860,7 @@ void WebWsAdapter::handle_client(int fd) {
             body = "<h1>opendof-bridge running</h1><p>web-test/index.html not found.</p>";
         }
     }
+send_http:
     std::ostringstream http;
     http << "HTTP/1.1 200 OK\r\n"
          << "Content-Type: " << ctype << "\r\n"

@@ -49,7 +49,7 @@ Tested live against **Pro Tools 2026.4** on macOS (isolated temporary sessions, 
 |---|---|---|
 | **Channel Strips / 通道条** | Track enumeration (names, colors, types), bidirectional Volume Faders (`et=1` Touch + 1024-step dB table), Mute / Solo / Select / Record Arm + LED callbacks | **1.53 ms** explicit-touch RTT / **2.30 ms** auto-touch RTT; Mute/Solo/Select **1.75–2.56 ms** |
 | **Live Metering / 实时电平表** | `EUBM` UDP batched Main (`p23=63`) + Gain Reduction (`p23=73`) meters across multi-page banking, 30 FPS per-device throttling, zero slot leaks | 16-track Page 1 ↔ Page 2 verified (`-18.0 dBFS` → `0.7` exact, zero cross-talk, `unsafe_slots=0`) |
-| **Multi-Surface & Banking / 多设备翻页** | Simultaneous UDP OSC + WebSocket devices, independent banks, shared upstream refcounting, **Bank Link PT** (`0x71` leftmost write + `0x7F` DAW focus follow), live in-session add-track hot refresh (`0x0015`) | 12→13 track live edit (`conn_epoch=1`, `session_instance_id=1`, `quarantined_forwarded=0`) |
+| **Multi-Surface, Cooperation & Profiles / 多设备协同与插件式 Profile** | Simultaneous UDP OSC + WebSocket devices, **4 cooperation modes** (`Independent`, `LinkedBank` gang/spill, `Mirror`, `FollowSelected`), **Bank Link PT**, **Tier-1 declarative JSON Profile system** (`profiles/<id>/`, hot plugin-style import via `/devices`, shipped `default_osc` / `touchosc_simple` / `diy_atmos_joystick`) | 6/6 CTest suites + live multi-device browser verification (linked `#1–8` + `#9–16` & live DIY profile install) |
 | **Transport & Global Commands / 走带与全局命令** | Play / Stop / Record / Loop + full **1,211 Pro Tools native commands** tree enumeration & execution | All **1,211** commands enumerated in **26.0 ms**; Play/Stop verified via PTSL |
 | **Automation Mode / 自动化模式** | Read & set track Automation Mode (`Off`, `Read`, `Write`, `Touch`, `Latch`, `Touch/Latch`) via `role=19` + 12-entry table | `Off → Touch → Read` confirmed by live `0x002F` readback |
 | **AAX Plugins / AAX 插件全控** | Headless plugin catalog browsing (45 categories), mount/unmount on slots A–J, read all parameters & live `TSIL` display strings, relative parameter nudge, bypass toggle (`prim=9` active LED), plugin window open/close (`Attr 80`) | Mounted `Dyn3 Compressor/Limiter`, nudged `Threshold` `-24.0 dB → -24.2 dB`, Bypass ON/OFF verified (`43–74 ms`), clean unmount |
@@ -83,7 +83,8 @@ Prerequisites:
 ```
 - **Browser Virtual Mixer**: `http://127.0.0.1:8080`
 - **Pro Tools 1:1 Surround / Atmos 3D Panner**: `http://127.0.0.1:8080/panner`
-- **Phone OSC Apps** (e.g. TouchOSC / Open Stage Control on the same Wi-Fi): point UDP OSC host to the LAN IP printed on startup, port `9000`, and send `/sync 1` to receive an immediate bank snapshot.
+- **Multi-Device Cooperation & Profile Manager**: `http://127.0.0.1:8080/devices`
+- **Phone OSC Apps** (e.g. TouchOSC / Open Stage Control on the same Wi-Fi): point UDP OSC host to the LAN IP printed on startup, port `9000`, and send `/sync 1` to receive an immediate bank snapshot. You can bind any connected device to `touchosc_simple`, `diy_atmos_joystick`, or import a custom JSON Profile live at `/devices`.
 
 ---
 
@@ -112,6 +113,8 @@ Prerequisites:
 
 ### Local HTTP Diagnostics & Inspection API
 Available on `--http-port` (default `8080`):
+- `GET /api/profiles` / `POST /api/profiles/import` / `POST /api/profiles/reload` / `POST /api/profiles/delete` — manage & hot-import Tier-1 declarative JSON device profiles
+- `GET /api/devices` / `POST /api/device/config` — inspect connected surfaces and live-switch cooperation mode (`independent` / `linked` / `mirror` / `follow`), group/order, bank width, and bound profile
 - `GET /api/diagnostics` — live engine health, epoch/session/topology IDs, slot pool & queue counters
 - `GET /api/tracks` — live track list
 - `GET /api/commands[?q=filter]` — enumerate all 1,211 Pro Tools commands
@@ -128,11 +131,11 @@ Available on `--http-port` (default `8080`):
 
 ## Project Status & Roadmap / 当前状态与路线图
 
-- **Completed**: C++20 core engine, full EUCON protocol feature parity (faders, switches, meters, multi-page banking, Bank Link PT, transport, automation mode, AAX plugins, sends/I/O, 1,211 commands, pan), UDP OSC + WebSocket adapters, built-in Web virtual OSC mixer, 5 offline CTest suites, and live Pro Tools isolated-session verification.
+- **Completed**: C++20 core engine, full EUCON protocol feature parity (faders, switches, meters, multi-page banking, Bank Link PT, transport, automation mode, AAX plugins, sends/I/O, 1,211 commands, 1:1 Pro Tools Surround/Atmos 3D Panner), **Multi-Device Cooperation Modes (`Independent` / `LinkedBank` / `Mirror` / `FollowSelected`)**, **Tier-1 Declarative Device Profile System** with plugin-style hot JSON import (`/devices`), UDP OSC + WebSocket adapters, 6 offline CTest suites, and live Pro Tools verification.
 - **Upcoming**:
-  - **M2.5 Endurance & Studio Hardening**: 30+ minute soak test, same-GUID clone switch, and disconnect/reconnect stress gate before recommending daily commercial session use.
-  - **Profile / Extension System**: Declarative JSON device profile importer (`profiles/`) for community-contributed DIY and third-party controllers.
-  - **Windows Port**: Implement `src/platform/win/` (`Bonjour` / `dns-sd`, Winsock2) against the existing `IPlatform` interface.
+  - **M2.5 Endurance & Studio Hardening**: 30+ minute soak test, same-GUID clone switch, and disconnect/reconnect stress gate (runs against isolated temporary Pro Tools sessions).
+  - **M4 Official Avid S1 Coexistence**: Dedicated experiment for hybrid/coexistence workflows alongside `EuControl`.
+  - **M5 Tier-2 External Extensions & Windows Port**: Out-of-process hardware extensions (e.g. USB/MIDI/HID), macOS menu-bar UI, and Windows `IPlatform` (`Bonjour` / Winsock2) port.
 
 ---
 

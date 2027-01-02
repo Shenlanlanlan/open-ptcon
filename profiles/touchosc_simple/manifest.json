@@ -1,0 +1,14 @@
+{
+  "api_version": 1,
+  "id": "touchosc_simple",
+  "name": "TouchOSC Classic 8-Ch Mixer",
+  "version": "1.0.0",
+  "author": "open-ptcon",
+  "description": "Classic TouchOSC Simple/Mix layout (/1/fader{n}, /1/mute{n}, /1/solo{n}, /1/rotary{n}, /1/label{n}) with 0..1 pan scaling.",
+  "transport": "osc_udp",
+  "fallback_default_osc": true,
+  "settings": [
+    { "key": "bank_size", "label": "Strip Width", "type": "int", "default": 8, "min": 1, "max": 16 },
+    { "key": "meter_fps", "label": "Meter Max FPS", "type": "int", "default": 25, "min": 0, "max": 60 }
+  ]
+}

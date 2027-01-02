@@ -17,8 +17,26 @@ namespace opendof::bridge {
 enum class DeviceFollowMode {
     Independent,
     FollowSelected,
-    LinkedBank
+    LinkedBank,
+    Mirror
 };
+
+inline std::string follow_mode_name(DeviceFollowMode m) {
+    switch (m) {
+        case DeviceFollowMode::Independent: return "independent";
+        case DeviceFollowMode::FollowSelected: return "follow";
+        case DeviceFollowMode::LinkedBank: return "linked";
+        case DeviceFollowMode::Mirror: return "mirror";
+    }
+    return "independent";
+}
+
+inline DeviceFollowMode parse_follow_mode(const std::string& s) {
+    if (s == "follow" || s == "follow_selected" || s == "FollowSelected") return DeviceFollowMode::FollowSelected;
+    if (s == "linked" || s == "linked_bank" || s == "LinkedBank" || s == "gang") return DeviceFollowMode::LinkedBank;
+    if (s == "mirror" || s == "Mirror") return DeviceFollowMode::Mirror;
+    return DeviceFollowMode::Independent;
+}
 
 struct DeviceViewConfig {
     std::string device_id;
@@ -26,10 +44,30 @@ struct DeviceViewConfig {
     uint32_t bank_offset{0};
     uint64_t device_view_rev{1};
     DeviceFollowMode follow_mode{DeviceFollowMode::Independent};
-    std::string bank_group;
+    std::string bank_group{"main"};
     bool subscribe_meters{true};
     bool bank_link_pt{true};           // Bidirectional Bank Link PT (console bank <-> PT focus)
     int64_t meter_min_interval_ms{33};  // ~30 FPS default for phones/browsers (0 = uncapped)
+    std::string profile_id{"default_osc"};
+    std::string transport{"osc_udp"};
+    int32_t group_order{0};
+};
+
+struct DeviceConfigPatch {
+    std::optional<std::string> profile_id;
+    std::optional<DeviceFollowMode> follow_mode;
+    std::optional<std::string> bank_group;
+    std::optional<int32_t> group_order;
+    std::optional<uint32_t> bank_size;
+    std::optional<uint32_t> bank_offset;
+    std::optional<bool> bank_link_pt;
+    std::optional<int64_t> meter_min_interval_ms;
+};
+
+struct DeviceStatusSnapshot {
+    DeviceViewConfig cfg;
+    uint64_t dropped_backpressure{0};
+    size_t active_gestures{0};
 };
 
 // Non-blocking per-device egress buffer:
@@ -79,6 +117,9 @@ public:
     void wake_egress();
 
     DeviceViewConfig get_device_view(const std::string& device_id) const;
+    std::string get_device_profile(const std::string& device_id) const;
+    bool update_device_config(const std::string& device_id, const DeviceConfigPatch& patch);
+    std::vector<DeviceStatusSnapshot> list_devices() const;
     size_t device_count() const;
     uint64_t total_dropped_backpressure() const;
 
@@ -93,7 +134,9 @@ private:
         DropOldEgressBuffer egress;
     };
 
-    void sync_device_upstream_subscriptions_locked(DeviceSlot& dev);
+    void sync_device_upstream_subscriptions_locked(DeviceSlot& dev, bool allow_bank_clamp = true);
+    std::vector<std::string> apply_linked_group_layout_locked(const std::string& group, uint32_t base_offset);
+    std::vector<std::string> sync_follow_selected_devices_locked(uint32_t target_track_idx);
     std::optional<core::TrackKey> resolve_target_locked(DeviceSlot& dev, const BridgeAction& action);
 
     core::ICoreEngine& engine_;

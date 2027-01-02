@@ -1,0 +1,17 @@
+{
+  "api_version": 1,
+  "profile_id": "diy_atmos_joystick",
+  "routes": [
+    { "osc": "/diy/joy/xyz", "action": "Pan3D", "dir": "tx", "target": "selected" },
+    { "osc": "/diy/fader", "action": "Fader", "dir": "both", "target": "selected" },
+    { "osc": "/diy/touch", "action": "FaderTouch", "dir": "tx", "target": "selected" },
+    { "osc": "/diy/btn/mute", "action": "Mute", "dir": "both", "target": "selected" },
+    { "osc": "/diy/btn/solo", "action": "Solo", "dir": "both", "target": "selected" },
+    { "osc": "/diy/btn/play", "action": "TransportPlay", "dir": "both" },
+    { "osc": "/diy/btn/stop", "action": "TransportStop", "dir": "both" },
+    { "osc": "/diy/btn/rec", "action": "TransportRecord", "dir": "both" },
+    { "osc": "/diy/btn/undo", "action": "GlobalCommand", "dir": "tx", "command": "Edit/Undo" },
+    { "osc": "/diy/btn/redo", "action": "GlobalCommand", "dir": "tx", "command": "Edit/Redo" },
+    { "osc": "/diy/sync", "action": "RequestSync", "dir": "tx" }
+  ]
+}

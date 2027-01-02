@@ -3,6 +3,7 @@
 #include "adapters/osc_codec.hpp"
 #include "bridge/surface_bridge.hpp"
 #include "core/engine.hpp"
+#include "profiles/profile_registry.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -20,7 +21,8 @@ public:
     WebWsAdapter(bridge::SurfaceBridge& bridge,
                  core::ICoreEngine& engine,
                  uint16_t http_port,
-                 std::filesystem::path web_dir);
+                 std::filesystem::path web_dir,
+                 profiles::ProfileRegistry* profiles = nullptr);
     ~WebWsAdapter();
 
     bool start();
@@ -34,6 +36,7 @@ private:
 
     bridge::SurfaceBridge& bridge_;
     core::ICoreEngine& engine_;
+    profiles::ProfileRegistry* profiles_{nullptr};
     uint16_t http_port_;
     uint16_t bound_port_{0};
     std::filesystem::path web_dir_;

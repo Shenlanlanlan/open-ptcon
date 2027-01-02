@@ -9,8 +9,16 @@
 
 namespace opendof::adapters {
 
-OscUdpAdapter::OscUdpAdapter(bridge::SurfaceBridge& bridge, uint16_t listen_port, uint16_t default_reply_port)
-    : bridge_(bridge), listen_port_(listen_port), default_reply_port_(default_reply_port) {}
+OscUdpAdapter::OscUdpAdapter(bridge::SurfaceBridge& bridge,
+                             uint16_t listen_port,
+                             uint16_t default_reply_port,
+                             profiles::ProfileRegistry* profiles,
+                             std::string default_profile_id)
+    : bridge_(bridge),
+      listen_port_(listen_port),
+      default_reply_port_(default_reply_port),
+      profiles_(profiles),
+      default_profile_id_(std::move(default_profile_id)) {}
 
 OscUdpAdapter::~OscUdpAdapter() {
     stop();
@@ -94,15 +102,29 @@ void OscUdpAdapter::recv_loop() {
         if (is_new) {
             bridge::DeviceViewConfig cfg;
             cfg.device_id = dev_id;
+            cfg.transport = "osc_udp";
+            cfg.profile_id = default_profile_id_;
             cfg.bank_size = 8;
-            bridge_.register_device(cfg, [this, reply_addr](const bridge::BridgeAction& act) {
-                for (const auto& om : bridge_action_to_osc(act)) {
+            if (profiles_) {
+                if (auto prof = profiles_->get_profile(cfg.profile_id); prof.has_value()) {
+                    cfg.bank_size = prof->default_bank_size;
+                    cfg.meter_min_interval_ms = prof->default_meter_fps > 0 ? (1000 / prof->default_meter_fps) : 0;
+                }
+            }
+            bridge_.register_device(cfg, [this, reply_addr, dev_id](const bridge::BridgeAction& act) {
+                std::vector<OscMessage> msgs = profiles_
+                    ? profiles_->translate_outbound(bridge_.get_device_profile(dev_id), act)
+                    : bridge_action_to_osc(act);
+                for (const auto& om : msgs) {
                     send_to_peer(reply_addr, om);
                 }
             });
         }
 
-        if (auto act = osc_to_bridge_action(*msg, dev_id); act.has_value()) {
+        auto act = profiles_
+            ? profiles_->translate_inbound(bridge_.get_device_profile(dev_id), *msg, dev_id)
+            : osc_to_bridge_action(*msg, dev_id);
+        if (act.has_value()) {
             bridge_.handle_device_action(*act);
         }
     }

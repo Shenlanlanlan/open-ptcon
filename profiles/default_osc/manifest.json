@@ -2,8 +2,9 @@
   "api_version": 1,
   "id": "default_osc",
   "name": "Standard OpenDOF OSC Surface",
-  "version": "0.1.0",
-  "author": "opendof-bridge",
+  "version": "1.0.0",
+  "author": "open-ptcon",
+  "description": "Built-in bidirectional OSC surface (/strip/{n}/..., /bank/..., /selected/..., /transport/...).",
   "transport": "osc_udp",
   "settings": [
     { "key": "listen_port", "label": "OSC Listen Port", "type": "int", "default": 9000, "min": 1024, "max": 65535 },
