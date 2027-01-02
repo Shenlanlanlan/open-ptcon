@@ -132,7 +132,7 @@ std::optional<std::vector<uint8_t>> maybe_build_challenge_reply(const uint8_t* s
     const uint8_t l1 = sysex[13], l2 = sysex[14], l3 = sysex[15], l4 = sysex[16];
     const uint8_t r1 = static_cast<uint8_t>(0x7Fu & (l1 + (l2 ^ 0x0Au) - l4));
     const uint8_t r2 = static_cast<uint8_t>(0x7Fu & ((l3 >> 4) ^ (l1 + l4)));
-    const uint8_t r3 = static_cast<uint8_t>(0x7Fu & (l4 - (l3 << 2) ^ (l1 | l2)));
+    const uint8_t r3 = static_cast<uint8_t>(0x7Fu & ((l4 - (l3 << 2)) ^ (l1 | l2)));
     const uint8_t r4 = static_cast<uint8_t>(0x7Fu & (l2 - l3 + (0xF0u ^ (l4 << 4))));
 
     std::vector<uint8_t> rep = {0xF0, 0x00, 0x00, 0x66, sysex[4], 0x02};

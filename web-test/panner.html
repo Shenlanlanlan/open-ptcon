@@ -458,7 +458,7 @@ function scheduleQuietSync(delayMs = 180) {
     quietSyncTimer = null;
     if (activeTouch) return;
     try {
-      const r = await fetch(`/api/track/${curTrackIdx}/pan`);
+      const r = await fetch(`/api/v1/track/${curTrackIdx}/pan`);
       const j = await r.json();
       for (const np of (j.params || [])) {
         const cur = byLower[np.name.toLowerCase()];
@@ -532,7 +532,7 @@ function connectWs() {
 
 // ---------------- Data Loading ----------------
 async function loadTracks(preserve = true, skipReloadIfSame = false) {
-  const r = await fetch('/api/tracks');
+  const r = await fetch('/api/v1/tracks');
   const j = await r.json();
   tracks = j.tracks || [];
   const sel = document.getElementById('trackSelect');
@@ -576,7 +576,7 @@ async function selectTrack(idx) {
 
 async function loadPanParams(idx) {
   try {
-    const r = await fetch(`/api/track/${idx}/pan`);
+    const r = await fetch(`/api/v1/track/${idx}/pan`);
     const j = await r.json();
     panMeta = j;
     params = j.params || [];
@@ -1138,7 +1138,7 @@ function wireXYCanvas(canvasId, side) {
     if (side === 'right' && !hasRightSide()) return;
     const ch = isStereoSurround() ? side : 'mono';
     const defX = isStereoSurround() ? (side === 'left' ? 0 : 100) : 50;
-    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=${defX}&y=100&ch=${ch}`);
+    await fetch(`/api/v1/track/${curTrackIdx}/pan/xy?x=${defX}&y=100&ch=${ch}`);
     scheduleQuietSync(180);
   });
 }
@@ -1149,17 +1149,17 @@ wireXYCanvas('xyCanvasR', 'right');
 async function quickPreset(kind) {
   const st = isStereoSurround();
   if (kind === 'front_center') {
-    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=100&ch=${st ? 'left' : 'mono'}`);
-    if (st) await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=100&ch=right`);
+    await fetch(`/api/v1/track/${curTrackIdx}/pan/xy?x=50&y=100&ch=${st ? 'left' : 'mono'}`);
+    if (st) await fetch(`/api/v1/track/${curTrackIdx}/pan/xy?x=50&y=100&ch=right`);
   } else if (kind === 'room_center') {
-    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=50&ch=${st ? 'left' : 'mono'}`);
-    if (st) await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=50&ch=right`);
+    await fetch(`/api/v1/track/${curTrackIdx}/pan/xy?x=50&y=50&ch=${st ? 'left' : 'mono'}`);
+    if (st) await fetch(`/api/v1/track/${curTrackIdx}/pan/xy?x=50&y=50&ch=right`);
   } else if (kind === 'wide_front') {
-    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=${st ? 0 : 50}&y=100&ch=${st ? 'left' : 'mono'}`);
-    if (st) await fetch(`/api/track/${curTrackIdx}/pan/xy?x=100&y=100&ch=right`);
+    await fetch(`/api/v1/track/${curTrackIdx}/pan/xy?x=${st ? 0 : 50}&y=100&ch=${st ? 'left' : 'mono'}`);
+    if (st) await fetch(`/api/v1/track/${curTrackIdx}/pan/xy?x=100&y=100&ch=right`);
   } else if (kind === 'rear_center') {
-    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=0&ch=${st ? 'left' : 'mono'}`);
-    if (st) await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=0&ch=right`);
+    await fetch(`/api/v1/track/${curTrackIdx}/pan/xy?x=50&y=0&ch=${st ? 'left' : 'mono'}`);
+    if (st) await fetch(`/api/v1/track/${curTrackIdx}/pan/xy?x=50&y=0&ch=right`);
   } else if (kind === 'ceiling' || kind === 'floor') {
     const z = (kind === 'ceiling') ? 100 : 0;
     const pL = sideParam('left', 'Height');
@@ -1174,7 +1174,7 @@ async function quickPreset(kind) {
 window.addEventListener('resize', () => requestAnimationFrame(drawAllCanvases));
 setInterval(async () => {
   try {
-    const r = await fetch('/api/diagnostics');
+    const r = await fetch('/api/v1/diagnostics');
     const j = await r.json();
     document.getElementById('diagBadge').textContent =
       `LAN ${j.lan_ip} | ep=${j.conn_epoch} | ${j.dry_run ? 'DRY-RUN' : 'LIVE PT'}`;

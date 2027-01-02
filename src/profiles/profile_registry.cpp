@@ -1,4 +1,5 @@
 #include "profiles/profile_registry.hpp"
+#include "common/str_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,10 +11,7 @@ namespace opendof::profiles {
 
 namespace {
 
-std::string to_lower_copy(std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
+using common::to_lower_copy;
 
 std::optional<std::string> read_text_file(const std::filesystem::path& p) {
     std::ifstream ifs(p, std::ios::binary);

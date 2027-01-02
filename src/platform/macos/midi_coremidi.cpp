@@ -85,6 +85,7 @@ public:
         }
         open_pairs_.clear();
         name_storage_.clear();
+        virt_dest_ctxs_.clear();
         if (in_port_) { MIDIPortDispose(in_port_); in_port_ = 0; }
         if (out_port_) { MIDIPortDispose(out_port_); out_port_ = 0; }
         if (client_) { MIDIClientDispose(client_); client_ = 0; }
@@ -168,6 +169,7 @@ public:
         if (it->second.virt_src) MIDIEndpointDispose(it->second.virt_src);
         open_pairs_.erase(it);
         name_storage_.erase(port_name);
+        virt_dest_ctxs_.erase(port_name);
     }
 
     bool create_virtual_port(const std::string& port_name) override {
@@ -178,10 +180,10 @@ public:
         CFStringRef cf_name = CFStringCreateWithCString(kCFAllocatorDefault, port_name.c_str(), kCFStringEncodingUTF8);
         if (!cf_name) return false;
 
-        auto name_ptr = std::make_unique<std::string>(port_name);
+        auto vctx = std::make_unique<VirtualDestCtx>(VirtualDestCtx{this, port_name});
         MIDIEndpointRef vdest = 0;
         MIDIEndpointRef vsrc = 0;
-        OSStatus st1 = MIDIDestinationCreate(client_, cf_name, &CoreMidiBackend::virt_read_proc, this, &vdest);
+        OSStatus st1 = MIDIDestinationCreate(client_, cf_name, &CoreMidiBackend::virt_read_proc, vctx.get(), &vdest);
         OSStatus st2 = MIDISourceCreate(client_, cf_name, &vsrc);
         CFRelease(cf_name);
         if (st1 != noErr || st2 != noErr) {
@@ -194,8 +196,7 @@ public:
         pair.virt_src = vsrc;
         pair.is_virtual = true;
         open_pairs_[port_name] = pair;
-        virt_dest_names_[vdest] = port_name;
-        name_storage_[port_name] = std::move(name_ptr);
+        virt_dest_ctxs_[port_name] = std::move(vctx);
         return true;
     }
 
@@ -258,15 +259,15 @@ private:
         self->dispatch_packets(*port_name, pktlist);
     }
 
+    struct VirtualDestCtx {
+        CoreMidiBackend* self{nullptr};
+        std::string port_name;
+    };
+
     static void virt_read_proc(const MIDIPacketList* pktlist, void* readProcRefCon, void* /*srcConnRefCon*/) {
-        auto* self = static_cast<CoreMidiBackend*>(readProcRefCon);
-        if (!self || !pktlist) return;
-        std::string pname;
-        {
-            std::lock_guard<std::mutex> lk(self->mu_);
-            if (!self->virt_dest_names_.empty()) pname = self->virt_dest_names_.begin()->second;
-        }
-        if (!pname.empty()) self->dispatch_packets(pname, pktlist);
+        auto* ctx = static_cast<VirtualDestCtx*>(readProcRefCon);
+        if (!ctx || !ctx->self || !pktlist || ctx->port_name.empty()) return;
+        ctx->self->dispatch_packets(ctx->port_name, pktlist);
     }
 
     void dispatch_packets(const std::string& port_name, const MIDIPacketList* pktlist) {
@@ -294,7 +295,7 @@ private:
     TopologyChangedCb on_topology_changed_;
     std::map<std::string, PortPair> open_pairs_;
     std::map<std::string, std::unique_ptr<std::string>> name_storage_;
-    std::map<MIDIEndpointRef, std::string> virt_dest_names_;
+    std::map<std::string, std::unique_ptr<VirtualDestCtx>> virt_dest_ctxs_;
 };
 
 }  // namespace

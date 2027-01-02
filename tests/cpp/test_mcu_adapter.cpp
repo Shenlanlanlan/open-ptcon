@@ -29,6 +29,23 @@ public:
         os_ports_.push_back({name, true, true, false});
     }
 
+    void remove_mock_os_port(const std::string& name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        os_ports_.erase(
+            std::remove_if(os_ports_.begin(), os_ports_.end(),
+                           [&](const platform::MidiPortInfo& p) { return p.name == name; }),
+            os_ports_.end());
+    }
+
+    void fire_topology_changed() {
+        TopologyChangedCb cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cb = on_topo_;
+        }
+        if (cb) cb();
+    }
+
     bool start(MidiBytesCb on_rx, TopologyChangedCb on_topology_changed) override {
         std::lock_guard<std::mutex> lk(mu_);
         on_rx_ = std::move(on_rx);
@@ -209,16 +226,19 @@ int main() {
         // Touch Strip 1 + move 14-bit fader to 75% (0x3000 -> lsb=0x00, msb=0x60)
         mock->inject_rx("SSL V-MIDI Port 1", {0x90, NOTE_TOUCH_BASE, 0x7F});
         mock->inject_rx("SSL V-MIDI Port 1", {0xE0, 0x00, 0x60});
+        adapter.flush_inbound_queue();
         EXPECT_NEAR(eng.tracks()[0].fader_norm, 12288.0 / 16383.0, 0.01);
 
         // Press Channel Nudge Right (0x31) while still touching -> MUST force-release touch AND shift both UF8s by +1!
         mock->inject_rx("SSL V-MIDI Port 1", {0x90, NOTE_CHAN_RIGHT, 0x7F});
+        adapter.flush_inbound_queue();
         EXPECT_EQ(sb.get_device_view("mcu:SSL V-MIDI Port 1").bank_offset, 1u);
         EXPECT_EQ(sb.get_device_view("mcu:SSL V-MIDI Port 2").bank_offset, 9u);
 
         // Toggle Mute on Strip 1 (now Track #2 "Snare"!) via 0x90 0x10 0x7F
         bool before_mute = eng.tracks()[1].mute;
         mock->inject_rx("SSL V-MIDI Port 1", {0x90, NOTE_MUTE_BASE, 0x7F});
+        adapter.flush_inbound_queue();
         EXPECT_EQ(eng.tracks()[1].mute, !before_mute);
         sb.flush_egress();
         auto after_mute = mock->take_sent();
@@ -233,6 +253,7 @@ int main() {
         EXPECT_TRUE(saw_mute_led);
 
         // Attach Behringer X-Touch -> MUST emit 0x72 8-color SysEx!
+        mock->add_mock_os_port("X-Touch");
         EXPECT_TRUE(adapter.attach_port("X-Touch", "xtouch_mcu", 0, false, false));
         sb.flush_egress();
         auto xt_pkts = mock->take_sent();
@@ -243,6 +264,81 @@ int main() {
             }
         }
         EXPECT_TRUE(saw_xt_color);
+
+        // 4. Passive Logic Control 0x01 challenge -> 0x02 reply + immediate full LCD/meter resync!
+        std::vector<uint8_t> chal = {
+            0xF0, 0x00, 0x00, 0x66, 0x14, 0x01,
+            'U', 'F', '8', '0', '0', '0', '1',
+            0x12, 0x34, 0x56, 0x20, 0xF7
+        };
+        mock->inject_rx("SSL V-MIDI Port 1", chal);
+        adapter.flush_inbound_queue();
+        sb.flush_egress();
+        auto hs_pkts = mock->take_sent();
+        bool saw_hs_02 = false;
+        bool saw_hs_lcd = false;
+        for (const auto& pkt : hs_pkts) {
+            if (pkt.port == "SSL V-MIDI Port 1" && pkt.bytes.size() == 18 && pkt.bytes[5] == 0x02) saw_hs_02 = true;
+            if (pkt.port == "SSL V-MIDI Port 1" && pkt.bytes.size() == 64 && pkt.bytes[5] == 0x12 && pkt.bytes[6] == 0x00) saw_hs_lcd = true;
+        }
+        EXPECT_TRUE(saw_hs_02);
+        EXPECT_TRUE(saw_hs_lcd);
+
+        // 5. Flip mode bidirectional symmetry (Fader <-> Pan, V-Pot <-> Fader)
+        mock->inject_rx("SSL V-MIDI Port 1", {0x90, NOTE_FLIP, 0x7F});  // Flip ON
+        adapter.flush_inbound_queue();
+        sb.flush_egress();
+        mock->take_sent();
+        // Move fader ch 0 to full right -> should pan Track #2 (bank_offset=1) to +1.0!
+        mock->inject_rx("SSL V-MIDI Port 1", {0xE0, 0x7F, 0x7F});
+        adapter.flush_inbound_queue();
+        EXPECT_NEAR(eng.tracks()[1].pan_norm, 1.0f, 0.02);
+        // Turn V-Pot ch 0 CW by +5 -> should raise Track #2 fader!
+        float f_before = eng.tracks()[1].fader_norm;
+        mock->inject_rx("SSL V-MIDI Port 1", {0xB0, CC_VPOT_DELTA_BASE, 0x05});
+        adapter.flush_inbound_queue();
+        EXPECT_TRUE(eng.tracks()[1].fader_norm > f_before);
+        mock->inject_rx("SSL V-MIDI Port 1", {0x90, NOTE_FLIP, 0x7F});  // Flip OFF
+        adapter.flush_inbound_queue();
+        sb.flush_egress();
+        mock->take_sent();
+
+        // 6. Hot-plug USB disconnect & reconnect reconciliation (reconcile_os_ports)
+        mock->inject_rx("SSL V-MIDI Port 2", {0x90, NOTE_TOUCH_BASE, 0x7F});  // Hold fader touch on Port 2
+        adapter.flush_inbound_queue();
+        mock->remove_mock_os_port("SSL V-MIDI Port 2");
+        mock->fire_topology_changed();
+        EXPECT_EQ(adapter.attached_ports().size(), 2u);  // Port 1 + X-Touch remain; Port 2 detached!
+        // Re-plug Port 2 -> auto-discovers and re-attaches!
+        mock->add_mock_os_port("SSL V-MIDI Port 2");
+        mock->fire_topology_changed();
+        EXPECT_EQ(adapter.attached_ports().size(), 3u);
+        auto units = adapter.list_attached_units();
+        EXPECT_EQ(units.size(), 3u);
+
+        // 7. Partial last bank page: empty slots must turn V-Pot ring OFF (0x00) & clear meter clip (0x0F)!
+        // Dry-run has 16 tracks; bank_offset=14 leaves slots 2..7 empty.
+        bridge::DeviceConfigPatch patch;
+        patch.follow_mode = bridge::DeviceFollowMode::Independent;
+        patch.bank_offset = 14;
+        EXPECT_TRUE(sb.update_device_config("mcu:X-Touch", patch));
+        sb.flush_egress();
+        auto empty_pkts = mock->take_sent();
+        bool saw_vpot_off_slot7 = false;
+        bool saw_meter_clip_clear_slot7 = false;
+        for (const auto& pkt : empty_pkts) {
+            if (pkt.port == "X-Touch" && pkt.bytes.size() == 3 &&
+                pkt.bytes[0] == 0xB0 && pkt.bytes[1] == static_cast<uint8_t>(CC_VPOT_RING_BASE + 7) &&
+                pkt.bytes[2] == 0x00) {
+                saw_vpot_off_slot7 = true;
+            }
+            if (pkt.port == "X-Touch" && pkt.bytes.size() == 2 &&
+                pkt.bytes[0] == 0xD0 && pkt.bytes[1] == static_cast<uint8_t>((7u << 4) | 0x0Fu)) {
+                saw_meter_clip_clear_slot7 = true;
+            }
+        }
+        EXPECT_TRUE(saw_vpot_off_slot7);
+        EXPECT_TRUE(saw_meter_clip_clear_slot7);
 
         adapter.stop();
         eng.stop();

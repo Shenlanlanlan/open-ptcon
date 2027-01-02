@@ -82,6 +82,9 @@ uint8_t encode_vpot_led_ring(float norm_0_1, VPotRingMode mode, bool center_dot 
 
 // Channel Pressure (0xD0) metering: level 0..12 (0x0E clip, 0x0F clear clip).
 uint8_t encode_meter_aftertouch(uint8_t ch_0_7, float norm_0_1, bool clip = false);
+inline uint8_t encode_meter_clear_clip(uint8_t ch_0_7) {
+    return static_cast<uint8_t>(((ch_0_7 & 0x07u) << 4) | 0x0Fu);
+}
 std::vector<uint8_t> build_meter_mode_sysex(uint8_t dev_id, uint8_t ch_0_7, uint8_t mode_mask = 0x07);
 std::vector<uint8_t> build_global_meter_mode_sysex(uint8_t dev_id, bool vertical = true);
 

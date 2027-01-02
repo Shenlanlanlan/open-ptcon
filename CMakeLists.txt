@@ -45,6 +45,8 @@ add_library(opendof_core STATIC
     src/core/meter_engine.cpp
     src/core/metrics.cpp
     src/core/engine.cpp
+    src/core/engine_panner.cpp
+    src/core/engine_plugins_io.cpp
 )
 target_include_directories(opendof_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(opendof_core PUBLIC opendof_platform Threads::Threads)
@@ -59,6 +61,7 @@ add_library(opendof_bridge_lib STATIC
     src/adapters/mcu_codec.cpp
     src/adapters/midi_mcu_adapter.cpp
     src/adapters/web_ws_adapter.cpp
+    src/adapters/web_api_router.cpp
 )
 target_include_directories(opendof_bridge_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(opendof_bridge_lib PUBLIC opendof_core Threads::Threads)

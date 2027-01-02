@@ -1,17 +1,13 @@
 #include "adapters/midi_mcu_adapter.hpp"
+#include "common/str_utils.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
+#include <set>
 
 namespace opendof::adapters {
 
 namespace {
-
-std::string to_lower_copy(std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
 
 std::string join_cells(const std::array<std::string, 8>& cells) {
     std::string out;
@@ -33,6 +29,20 @@ MidiMcuAdapter::~MidiMcuAdapter() {
     stop();
 }
 
+void MidiMcuAdapter::set_ports_changed_callback(PortsChangedCb cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ports_changed_cb_ = std::move(cb);
+}
+
+void MidiMcuAdapter::notify_ports_changed(size_t count) {
+    PortsChangedCb cb;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cb = ports_changed_cb_;
+    }
+    if (cb) cb(count);
+}
+
 bool MidiMcuAdapter::start(bool auto_discover) {
     if (running_.exchange(true)) return true;
     if (!midi_) {
@@ -42,12 +52,13 @@ bool MidiMcuAdapter::start(bool auto_discover) {
     bool ok = midi_->start(
         [this](const std::string& port, const uint8_t* data, size_t len) { on_midi_rx(port, data, len); },
         [this]() {
-            if (running_.load()) auto_discover_and_attach();
+            if (running_.load()) reconcile_os_ports();
         });
     if (!ok) {
         running_.store(false);
         return false;
     }
+    inbound_thread_ = std::thread(&MidiMcuAdapter::inbound_worker_loop, this);
     if (auto_discover) {
         auto_discover_and_attach();
     }
@@ -56,6 +67,8 @@ bool MidiMcuAdapter::start(bool auto_discover) {
 
 void MidiMcuAdapter::stop() {
     if (!running_.exchange(false)) return;
+    inbound_cv_.notify_all();
+    if (inbound_thread_.joinable()) inbound_thread_.join();
     std::vector<std::string> names;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -63,6 +76,66 @@ void MidiMcuAdapter::stop() {
     }
     for (const auto& nm : names) detach_port(nm);
     if (midi_) midi_->stop();
+}
+
+void MidiMcuAdapter::flush_inbound_queue() {
+    std::unique_lock<std::mutex> lk(inbound_mu_);
+    inbound_idle_cv_.wait(lk, [this]() {
+        return !running_.load() || (inbound_queue_.empty() && !inbound_busy_);
+    });
+}
+
+void MidiMcuAdapter::enqueue_inbound_actions(std::vector<bridge::BridgeAction>& actions) {
+    if (actions.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(inbound_mu_);
+        for (auto& a : actions) {
+            // Bound queue defensively against runaway MIDI floods while never dropping touches or bank events
+            if (inbound_queue_.size() > 2048 && a.param == bridge::ControlParam::Fader) continue;
+            inbound_queue_.push_back(std::move(a));
+        }
+    }
+    inbound_cv_.notify_one();
+}
+
+void MidiMcuAdapter::inbound_worker_loop() {
+    while (true) {
+        bridge::BridgeAction act;
+        {
+            std::unique_lock<std::mutex> lk(inbound_mu_);
+            inbound_cv_.wait(lk, [this]() { return !running_.load() || !inbound_queue_.empty(); });
+            if (!running_.load() && inbound_queue_.empty()) break;
+            if (inbound_queue_.empty()) continue;
+            act = std::move(inbound_queue_.front());
+            inbound_queue_.pop_front();
+            inbound_busy_ = true;
+        }
+        bridge_.handle_device_action(act);
+        {
+            std::lock_guard<std::mutex> lk(inbound_mu_);
+            inbound_busy_ = false;
+            if (inbound_queue_.empty()) inbound_idle_cv_.notify_all();
+        }
+    }
+    inbound_idle_cv_.notify_all();
+}
+
+void MidiMcuAdapter::send_meter_init(const McuUnitState& unit) {
+    if (!midi_ || !unit.enable_meters) return;
+    auto gm = mcu::build_global_meter_mode_sysex(unit.sysex_dev_id, unit.vertical_meters);
+    midi_->send_bytes(unit.port_name, gm.data(), gm.size());
+    for (uint8_t ch = 0; ch < 8; ++ch) {
+        auto cm = mcu::build_meter_mode_sysex(unit.sysex_dev_id, ch, 0x07u);
+        midi_->send_bytes(unit.port_name, cm.data(), cm.size());
+    }
+}
+
+void MidiMcuAdapter::send_assign_leds(const McuUnitState& unit) {
+    if (!midi_) return;
+    midi_->send_short(unit.port_name, 0x90, mcu::NOTE_ASSIGN_PAN, unit.vpot_mode == VPotMode::Pan ? 0x7Fu : 0x00u);
+    midi_->send_short(unit.port_name, 0x90, mcu::NOTE_ASSIGN_SEND, unit.vpot_mode == VPotMode::Send ? 0x7Fu : 0x00u);
+    midi_->send_short(unit.port_name, 0x90, mcu::NOTE_ASSIGN_PLUGIN, unit.vpot_mode == VPotMode::Plugin ? 0x7Fu : 0x00u);
+    midi_->send_short(unit.port_name, 0x90, mcu::NOTE_FLIP, unit.flip ? 0x7Fu : 0x00u);
 }
 
 bool MidiMcuAdapter::attach_port(const std::string& port_name,
@@ -84,6 +157,9 @@ bool MidiMcuAdapter::attach_port(const std::string& port_name,
     unit->port_name = port_name;
     unit->device_id = "mcu:" + port_name;
     unit->profile_id = prof_opt.has_value() ? prof_opt->id : "generic_mcu";
+    unit->group_order = group_order;
+    unit->is_extender = is_extender;
+    unit->is_virtual = create_virtual;
 
     bridge::DeviceViewConfig cfg;
     cfg.device_id = unit->device_id;
@@ -93,16 +169,14 @@ bool MidiMcuAdapter::attach_port(const std::string& port_name,
     cfg.group_order = group_order;
     cfg.meter_min_interval_ms = 25;
 
-    bool enable_meters = true;
-    bool vertical_meters = true;
     if (prof_opt.has_value()) {
         const auto& m = prof_opt->mcu;
         unit->sysex_dev_id = is_extender ? m.extender_sysex_device_id : m.sysex_device_id;
         unit->color_sysex_72 = (m.color_sysex_mode == "mcu_72_8color");
         unit->has_master_fader = m.has_master_fader;
+        unit->enable_meters = m.meter_enable_sysex;
+        unit->vertical_meters = m.vertical_meters;
         unit->soft_key_commands = m.soft_key_commands;
-        enable_meters = m.meter_enable_sysex;
-        vertical_meters = m.vertical_meters;
         cfg.bank_size = std::max<uint32_t>(1, std::min<uint32_t>(8, prof_opt->default_bank_size));
         cfg.follow_mode = bridge::parse_follow_mode(m.default_follow_mode);
         cfg.bank_group = m.default_bank_group.empty() ? unit->profile_id : m.default_bank_group;
@@ -111,44 +185,40 @@ bool MidiMcuAdapter::attach_port(const std::string& port_name,
         unit->sysex_dev_id = is_extender ? mcu::SYSEX_DEV_MCU_XT : mcu::SYSEX_DEV_MCU;
     }
 
-    uint8_t dev_id_byte = unit->sysex_dev_id;
+    size_t attached_cnt = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        McuUnitState* uptr = unit.get();
         units_[port_name] = std::move(unit);
-    }
-
-    // Enable MCU LCD/LED meters & initial Pan assign LED on hardware
-    if (enable_meters) {
-        auto gm = mcu::build_global_meter_mode_sysex(dev_id_byte, vertical_meters);
-        midi_->send_bytes(port_name, gm.data(), gm.size());
-        for (uint8_t ch = 0; ch < 8; ++ch) {
-            auto cm = mcu::build_meter_mode_sysex(dev_id_byte, ch, 0x07u);
-            midi_->send_bytes(port_name, cm.data(), cm.size());
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = units_.find(port_name);
-        if (it != units_.end()) send_assign_leds(*it->second);
+        attached_cnt = units_.size();
+        send_meter_init(*uptr);
+        send_assign_leds(*uptr);
     }
 
     bridge_.register_device(cfg, [this, port_name](const bridge::BridgeAction& act) {
         on_bridge_action(port_name, act);
     });
+    notify_ports_changed(attached_cnt);
     return true;
 }
 
-void MidiMcuAdapter::detach_port(const std::string& port_name) {
+bool MidiMcuAdapter::detach_port(const std::string& port_name) {
     std::string dev_id;
     uint8_t sysex_id = mcu::SYSEX_DEV_MCU;
+    std::vector<bridge::BridgeAction> releases;
+    size_t remaining = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = units_.find(port_name);
-        if (it == units_.end()) return;
-        force_release_all_touches(*it->second);
+        if (it == units_.end()) return false;
+        collect_release_all_touches_locked(*it->second, releases);
         dev_id = it->second->device_id;
         sysex_id = it->second->sysex_dev_id;
         units_.erase(it);
+        remaining = units_.size();
+    }
+    for (const auto& rel : releases) {
+        bridge_.handle_device_action(rel);
     }
     bridge_.unregister_device(dev_id);
     if (midi_) {
@@ -156,6 +226,53 @@ void MidiMcuAdapter::detach_port(const std::string& port_name) {
         midi_->send_bytes(port_name, off.data(), off.size());
         midi_->close_port_pair(port_name);
     }
+    notify_ports_changed(remaining);
+    return true;
+}
+
+bool MidiMcuAdapter::resync_port(const std::string& port_name) {
+    if (!running_.load()) return false;
+    std::string dev_id;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = units_.find(port_name);
+        if (it == units_.end()) return false;
+        auto& u = *it->second;
+        u.last_sent_row0.clear();
+        u.last_sent_row1.clear();
+        send_meter_init(u);
+        send_assign_leds(u);
+        dev_id = u.device_id;
+    }
+    bridge::BridgeAction sync;
+    sync.device_id = dev_id;
+    sync.source = bridge::ActionSource::DeviceInput;
+    sync.op_kind = bridge::ActionOpKind::Momentary;
+    sync.target_mode = bridge::TargetMode::BridgeSystem;
+    sync.param = bridge::ControlParam::RequestSync;
+    return bridge_.handle_device_action(sync);
+}
+
+size_t MidiMcuAdapter::reconcile_os_ports() {
+    if (!midi_ || !running_.load()) return 0;
+    auto os_ports = midi_->list_ports();
+    std::set<std::string> live_names;
+    for (const auto& p : os_ports) {
+        if (p.is_input || p.is_output) live_names.insert(p.name);
+    }
+    std::vector<std::string> vanished;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [nm, u] : units_) {
+            if (!u->is_virtual && live_names.count(nm) == 0) {
+                vanished.push_back(nm);
+            }
+        }
+    }
+    for (const auto& nm : vanished) {
+        detach_port(nm);
+    }
+    return auto_discover_and_attach();
 }
 
 size_t MidiMcuAdapter::auto_discover_and_attach() {
@@ -166,13 +283,13 @@ size_t MidiMcuAdapter::auto_discover_and_attach() {
     size_t attached_now = 0;
     for (const auto& prof : all_profiles) {
         if (prof.transport != "midi_mcu" || prof.mcu.port_match.empty()) continue;
-        std::string match_low = to_lower_copy(prof.mcu.port_match);
+        std::string match_low = common::to_lower_copy(prof.mcu.port_match);
 
         // Collect all matching OS ports (excluding our own virtual ports unless matched explicitly)
         std::vector<std::string> matched;
         for (const auto& p : os_ports) {
-            if (!p.is_input || !p.is_output) continue;
-            if (to_lower_copy(p.name).find(match_low) == std::string::npos) continue;
+            if (!p.is_input || !p.is_output || p.is_virtual) continue;
+            if (common::to_lower_copy(p.name).find(match_low) == std::string::npos) continue;
 
             // Special rule for SSL 360° UF8: auto-attach ONLY Layer 1 ports (1..4), never all 12 ports across 3 layers!
             if (prof.id == "ssl_uf8_mcu") {
@@ -193,7 +310,7 @@ size_t MidiMcuAdapter::auto_discover_and_attach() {
                 already = (units_.count(matched[i]) > 0);
             }
             if (already) continue;
-            bool is_ext = (i > 0) || (to_lower_copy(matched[i]).find("ext") != std::string::npos);
+            bool is_ext = (i > 0) || (common::to_lower_copy(matched[i]).find("ext") != std::string::npos);
             if (attach_port(matched[i], prof.id, static_cast<int32_t>(i), is_ext, false)) {
                 ++attached_now;
             }
@@ -214,7 +331,26 @@ std::vector<std::string> MidiMcuAdapter::attached_ports() const {
     return out;
 }
 
-void MidiMcuAdapter::force_release_all_touches(McuUnitState& unit) {
+std::vector<McuAttachedPortInfo> MidiMcuAdapter::list_attached_units() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<McuAttachedPortInfo> out;
+    out.reserve(units_.size());
+    for (const auto& [_, u] : units_) {
+        McuAttachedPortInfo info;
+        info.port_name = u->port_name;
+        info.device_id = u->device_id;
+        info.profile_id = u->profile_id;
+        info.group_order = u->group_order;
+        info.is_extender = u->is_extender;
+        info.is_virtual = u->is_virtual;
+        info.sysex_dev_id = u->sysex_dev_id;
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+void MidiMcuAdapter::collect_release_all_touches_locked(McuUnitState& unit,
+                                                        std::vector<bridge::BridgeAction>& out_actions) {
     for (uint8_t ch = 0; ch < 8; ++ch) {
         if (unit.touch_mask & (1u << ch)) {
             unit.touch_mask &= static_cast<uint16_t>(~(1u << ch));
@@ -228,18 +364,10 @@ void MidiMcuAdapter::force_release_all_touches(McuUnitState& unit) {
             a.param = bridge::ControlParam::FaderTouch;
             a.bool_val = false;
             a.capacitive_touch = true;
-            bridge_.handle_device_action(a);
+            out_actions.push_back(std::move(a));
             unit.strip_gesture_ids[ch] = 0;
         }
     }
-}
-
-void MidiMcuAdapter::send_assign_leds(McuUnitState& unit) {
-    if (!midi_) return;
-    midi_->send_short(unit.port_name, 0x90, mcu::NOTE_ASSIGN_PAN, unit.vpot_mode == VPotMode::Pan ? 0x7Fu : 0x00u);
-    midi_->send_short(unit.port_name, 0x90, mcu::NOTE_ASSIGN_SEND, unit.vpot_mode == VPotMode::Send ? 0x7Fu : 0x00u);
-    midi_->send_short(unit.port_name, 0x90, mcu::NOTE_ASSIGN_PLUGIN, unit.vpot_mode == VPotMode::Plugin ? 0x7Fu : 0x00u);
-    midi_->send_short(unit.port_name, 0x90, mcu::NOTE_FLIP, unit.flip ? 0x7Fu : 0x00u);
 }
 
 void MidiMcuAdapter::flush_lcd_if_changed(McuUnitState& unit, uint8_t row) {
@@ -254,26 +382,39 @@ void MidiMcuAdapter::flush_lcd_if_changed(McuUnitState& unit, uint8_t row) {
 }
 
 void MidiMcuAdapter::on_midi_rx(const std::string& port_name, const uint8_t* data, size_t len) {
-    std::vector<mcu::MidiPacketMsg> parsed;
+    std::vector<bridge::BridgeAction> actions;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = units_.find(port_name);
         if (it == units_.end()) return;
-        parsed = it->second->parser.feed(data, len);
+        auto parsed = it->second->parser.feed(data, len);
+        for (const auto& msg : parsed) {
+            handle_parsed_msg_locked(*it->second, msg, actions);
+        }
     }
-    for (const auto& msg : parsed) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = units_.find(port_name);
-        if (it == units_.end()) return;
-        handle_parsed_msg(*it->second, msg);
-    }
+    // Enqueue to dedicated non-realtime worker so CoreMIDI read_proc returns in <10us and never blocks on EUCON RPCs!
+    enqueue_inbound_actions(actions);
 }
 
-void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacketMsg& msg) {
-    // 1. SysEx: passive Logic Control challenge-response handshake (0x01 -> 0x02)
+void MidiMcuAdapter::handle_parsed_msg_locked(McuUnitState& unit,
+                                              const mcu::MidiPacketMsg& msg,
+                                              std::vector<bridge::BridgeAction>& out_actions) {
+    // 1. SysEx: passive Logic Control challenge-response handshake (0x01 -> 0x02) + immediate full resync!
     if (msg.is_sysex) {
         if (auto rep = mcu::maybe_build_challenge_reply(msg.sysex.data(), msg.sysex.size()); rep.has_value() && midi_) {
             midi_->send_bytes(unit.port_name, rep->data(), rep->size());
+            unit.last_sent_row0.clear();
+            unit.last_sent_row1.clear();
+            send_meter_init(unit);
+            send_assign_leds(unit);
+            bridge::BridgeAction sync;
+            sync.device_id = unit.device_id;
+            sync.source = bridge::ActionSource::DeviceInput;
+            sync.op_kind = bridge::ActionOpKind::Momentary;
+            sync.target_mode = bridge::TargetMode::BridgeSystem;
+            sync.param = bridge::ControlParam::RequestSync;
+            sync.int_val = 1;  // Fast instant snapshot from live cached track state (<1ms!)
+            out_actions.push_back(std::move(sync));
         }
         return;
     }
@@ -292,14 +433,16 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
         a.target_mode = bridge::TargetMode::BankSlot;
         a.bank_slot_index = ch;
         if (!unit.flip) {
+            unit.fader_norm[ch] = norm;
             a.param = bridge::ControlParam::Fader;
             a.axes.push_back({"v", norm, true});
         } else {
             // Flip mode: fader controls Pan (-1..+1)
+            unit.pan_norm[ch] = norm * 2.0f - 1.0f;
             a.param = bridge::ControlParam::Pan;
-            a.axes.push_back({"v", norm * 2.0f - 1.0f, true});
+            a.axes.push_back({"v", unit.pan_norm[ch], true});
         }
-        bridge_.handle_device_action(a);
+        out_actions.push_back(std::move(a));
         return;
     }
 
@@ -314,7 +457,13 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
         a.source = bridge::ActionSource::DeviceInput;
         a.target_mode = bridge::TargetMode::BankSlot;
         a.bank_slot_index = slot;
-        if (unit.vpot_mode == VPotMode::Pan) {
+        if (unit.flip) {
+            // Flip mode: V-Pot controls Fader!
+            unit.fader_norm[slot] = std::clamp(unit.fader_norm[slot] + static_cast<float>(delta) * 0.02f, 0.0f, 1.0f);
+            a.op_kind = bridge::ActionOpKind::SetValue;
+            a.param = bridge::ControlParam::Fader;
+            a.axes.push_back({"v", unit.fader_norm[slot], true});
+        } else if (unit.vpot_mode == VPotMode::Pan) {
             unit.pan_norm[slot] = std::clamp(unit.pan_norm[slot] + static_cast<float>(delta) * 0.05f, -1.0f, 1.0f);
             a.op_kind = bridge::ActionOpKind::SetValue;
             a.param = bridge::ControlParam::Pan;
@@ -331,7 +480,7 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
             a.text_val = "0";
             a.int_val = delta * 4;
         }
-        bridge_.handle_device_action(a);
+        out_actions.push_back(std::move(a));
         return;
     }
 
@@ -359,7 +508,7 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
         a.param = bridge::ControlParam::FaderTouch;
         a.bool_val = pressed;
         a.capacitive_touch = true;
-        bridge_.handle_device_action(a);
+        out_actions.push_back(std::move(a));
         if (!pressed) unit.strip_gesture_ids[slot] = 0;
         return;
     }
@@ -408,7 +557,7 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
                 a.axes.push_back({"v", 0.0f, true});
             }
         }
-        bridge_.handle_device_action(a);
+        out_actions.push_back(std::move(a));
         return;
     }
 
@@ -420,12 +569,26 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
         send_assign_leds(unit);
         return;
     }
-    if (note == mcu::NOTE_FLIP) { unit.flip = !unit.flip; send_assign_leds(unit); return; }
+    if (note == mcu::NOTE_FLIP) {
+        collect_release_all_touches_locked(unit, out_actions);
+        unit.flip = !unit.flip;
+        send_assign_leds(unit);
+        // Re-sync faders & V-Pot rings to reflect flipped state immediately!
+        bridge::BridgeAction sync;
+        sync.device_id = unit.device_id;
+        sync.source = bridge::ActionSource::DeviceInput;
+        sync.op_kind = bridge::ActionOpKind::Momentary;
+        sync.target_mode = bridge::TargetMode::BridgeSystem;
+        sync.param = bridge::ControlParam::RequestSync;
+        sync.int_val = 1;
+        out_actions.push_back(std::move(sync));
+        return;
+    }
 
     // 4d. Bank & Channel Nudge (force-release active touches + clear LCD diff cache so screen always redraws!)
     if (note == mcu::NOTE_BANK_LEFT || note == mcu::NOTE_BANK_RIGHT ||
         note == mcu::NOTE_CHAN_LEFT || note == mcu::NOTE_CHAN_RIGHT) {
-        force_release_all_touches(unit);
+        collect_release_all_touches_locked(unit, out_actions);
         unit.last_sent_row0.clear();
         unit.last_sent_row1.clear();
         bridge::BridgeAction a;
@@ -437,7 +600,7 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
         else if (note == mcu::NOTE_BANK_RIGHT) a.param = bridge::ControlParam::BankNext;
         else if (note == mcu::NOTE_CHAN_LEFT) a.param = bridge::ControlParam::NudgePrev;
         else a.param = bridge::ControlParam::NudgeNext;
-        bridge_.handle_device_action(a);
+        out_actions.push_back(std::move(a));
         return;
     }
 
@@ -454,7 +617,7 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
         else if (note == mcu::NOTE_AUTO_WRITE) a.text_val = "Write";
         else if (note == mcu::NOTE_AUTO_TOUCH) a.text_val = "Touch";
         else a.text_val = "Latch";
-        bridge_.handle_device_action(a);
+        out_actions.push_back(std::move(a));
         return;
     }
 
@@ -470,7 +633,7 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
         else if (note == mcu::NOTE_STOP) a.param = bridge::ControlParam::TransportStop;
         else if (note == mcu::NOTE_RECORD) a.param = bridge::ControlParam::TransportRecord;
         else a.param = bridge::ControlParam::TransportLoop;
-        bridge_.handle_device_action(a);
+        out_actions.push_back(std::move(a));
         return;
     }
 
@@ -484,7 +647,7 @@ void MidiMcuAdapter::handle_parsed_msg(McuUnitState& unit, const mcu::MidiPacket
         a.target_mode = bridge::TargetMode::BridgeSystem;
         a.param = bridge::ControlParam::GlobalCommand;
         a.text_val = skit->second;
-        bridge_.handle_device_action(a);
+        out_actions.push_back(std::move(a));
         return;
     }
 }
@@ -518,11 +681,26 @@ void MidiMcuAdapter::on_bridge_action(const std::string& port_name, const bridge
 
     switch (act.param) {
         case bridge::ControlParam::Fader: {
-            if (!act.axes.empty() && !(unit.touch_mask & (1u << ch))) {
-                auto [lsb, msb] = mcu::norm_to_pitch_bend(act.axes[0].value);
-                midi_->send_short(port_name, static_cast<uint8_t>(0xE0u | ch), lsb, msb);
+            if (!act.axes.empty()) {
+                unit.strip_available[ch] = act.axes[0].available;
+                unit.fader_norm[ch] = act.axes[0].value;
+                if (!unit.flip) {
+                    if (!(unit.touch_mask & (1u << ch))) {
+                        auto [lsb, msb] = mcu::norm_to_pitch_bend(act.axes[0].value);
+                        midi_->send_short(port_name, static_cast<uint8_t>(0xE0u | ch), lsb, msb);
+                    }
+                } else {
+                    uint8_t ring = act.axes[0].available
+                        ? mcu::encode_vpot_led_ring(act.axes[0].value, mcu::VPotRingMode::WrapFill, false)
+                        : 0x00u;
+                    midi_->send_short(port_name, 0xB0, static_cast<uint8_t>(mcu::CC_VPOT_RING_BASE + ch), ring);
+                }
             }
-            unit.lcd_row1[ch] = mcu::format_mcu_cell_7(act.text_val);
+            std::string ftxt = act.text_val;
+            if (ftxt.size() > 7 && ftxt.size() >= 3 && ftxt.compare(ftxt.size() - 3, 3, " dB") == 0) {
+                ftxt.erase(ftxt.size() - 3, 1);  // "-28.9 dB" -> "-28.9dB" (fits 7-char MCU LCD cleanly!)
+            }
+            unit.lcd_row1[ch] = mcu::format_mcu_cell_7(ftxt);
             flush_lcd_if_changed(unit, 1);
             break;
         }
@@ -530,9 +708,17 @@ void MidiMcuAdapter::on_bridge_action(const std::string& port_name, const bridge
             if (!act.axes.empty()) {
                 unit.pan_norm[ch] = act.axes[0].value;
                 float norm01 = std::clamp((act.axes[0].value + 1.0f) * 0.5f, 0.0f, 1.0f);
-                bool center = std::fabs(act.axes[0].value) < 0.04f;
-                uint8_t ring = mcu::encode_vpot_led_ring(norm01, mcu::VPotRingMode::BoostCut, center);
-                midi_->send_short(port_name, 0xB0, static_cast<uint8_t>(mcu::CC_VPOT_RING_BASE + ch), ring);
+                if (!unit.flip) {
+                    uint8_t ring = 0x00u;
+                    if (act.axes[0].available) {
+                        bool center = std::fabs(act.axes[0].value) < 0.04f;
+                        ring = mcu::encode_vpot_led_ring(norm01, mcu::VPotRingMode::BoostCut, center);
+                    }
+                    midi_->send_short(port_name, 0xB0, static_cast<uint8_t>(mcu::CC_VPOT_RING_BASE + ch), ring);
+                } else if (!(unit.touch_mask & (1u << ch))) {
+                    auto [lsb, msb] = mcu::norm_to_pitch_bend(act.axes[0].available ? norm01 : 0.0f);
+                    midi_->send_short(port_name, static_cast<uint8_t>(0xE0u | ch), lsb, msb);
+                }
             }
             // Snapshot carries Track Name in Pan's text_val!
             if (!act.text_val.empty() || (!act.axes.empty() && !act.axes[0].available)) {
@@ -571,9 +757,14 @@ void MidiMcuAdapter::on_bridge_action(const std::string& port_name, const bridge
             float v = (!act.axes.empty() && act.meter_avail != core::MeterAvailability::Unavailable)
                           ? act.axes[0].value
                           : -1.0f;
-            bool clip = (v >= 0.99f);
-            uint8_t at = mcu::encode_meter_aftertouch(ch, v, clip);
-            midi_->send_short2(port_name, 0xD0, at);
+            if (v < 0.0f) {
+                midi_->send_short2(port_name, 0xD0, mcu::encode_meter_clear_clip(ch));
+                midi_->send_short2(port_name, 0xD0, mcu::encode_meter_aftertouch(ch, -1.0f, false));
+            } else {
+                bool clip = (v >= 0.99f);
+                uint8_t at = mcu::encode_meter_aftertouch(ch, v, clip);
+                midi_->send_short2(port_name, 0xD0, at);
+            }
             break;
         }
         default:

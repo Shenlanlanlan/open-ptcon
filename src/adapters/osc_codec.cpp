@@ -1,5 +1,7 @@
 #include "adapters/osc_codec.hpp"
+#include "common/str_utils.hpp"
 #include "core/wire.hpp"
+#include "profiles/mini_json.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -58,18 +60,6 @@ std::optional<uint32_t> parse_sub_slot_0based(const std::string& tok) {
         if (v >= 1 && v <= 10) return static_cast<uint32_t>(v - 1);
     } catch (...) {}
     return std::nullopt;
-}
-
-std::string json_escape(const std::string& s) {
-    std::string out;
-    for (char c : s) {
-        if (c == '\"') out += "\\\"";
-        else if (c == '\\') out += "\\\\";
-        else if (c == '\n') out += "\\n";
-        else if (c == '\r') out += "\\r";
-        else out.push_back(c);
-    }
-    return out;
 }
 
 }  // namespace
@@ -136,60 +126,38 @@ std::optional<OscMessage> decode_osc(const uint8_t* data, size_t len) {
 
 std::string osc_to_json(const OscMessage& msg) {
     std::ostringstream oss;
-    oss << "{\"addr\":\"" << json_escape(msg.address) << "\",\"args\":[";
+    oss << "{\"addr\":\"" << common::json_escape(msg.address) << "\",\"args\":[";
     for (size_t i = 0; i < msg.args.size(); ++i) {
         if (i > 0) oss << ",";
         const auto& a = msg.args[i];
         if (std::holds_alternative<int32_t>(a)) oss << std::get<int32_t>(a);
         else if (std::holds_alternative<float>(a)) oss << std::get<float>(a);
-        else oss << "\"" << json_escape(std::get<std::string>(a)) << "\"";
+        else oss << "\"" << common::json_escape(std::get<std::string>(a)) << "\"";
     }
     oss << "]}";
     return oss.str();
 }
 
 std::optional<OscMessage> json_to_osc(const std::string& json) {
-    // Lightweight parser for `{"addr":"/...", "args":[...]}` sent by Web test mixer.
-    auto addr_key = json.find("\"addr\"");
-    if (addr_key == std::string::npos) return std::nullopt;
-    auto q1 = json.find('\"', json.find(':', addr_key));
-    if (q1 == std::string::npos) return std::nullopt;
-    auto q2 = json.find('\"', q1 + 1);
-    if (q2 == std::string::npos) return std::nullopt;
+    auto pr = profiles::parse_json(json);
+    if (!pr.ok || !pr.value.is_object()) return std::nullopt;
+    std::string addr = pr.value.get_string("addr");
+    if (addr.empty()) return std::nullopt;
 
     OscMessage msg;
-    msg.address = json.substr(q1 + 1, q2 - q1 - 1);
-
-    auto args_key = json.find("\"args\"");
-    if (args_key == std::string::npos) return msg;
-    auto lb = json.find('[', args_key);
-    auto rb = json.find(']', lb == std::string::npos ? 0 : lb);
-    if (lb == std::string::npos || rb == std::string::npos || rb <= lb) return msg;
-
-    std::string inner = json.substr(lb + 1, rb - lb - 1);
-    size_t p = 0;
-    while (p < inner.size()) {
-        while (p < inner.size() && (inner[p] == ' ' || inner[p] == ',' || inner[p] == '\t')) ++p;
-        if (p >= inner.size()) break;
-        if (inner[p] == '\"') {
-            size_t e = inner.find('\"', p + 1);
-            if (e == std::string::npos) break;
-            msg.args.emplace_back(inner.substr(p + 1, e - p - 1));
-            p = e + 1;
-        } else {
-            size_t e = p;
-            while (e < inner.size() && inner[e] != ',' && inner[e] != ' ') ++e;
-            std::string tok = inner.substr(p, e - p);
-            if (tok == "true") {
-                msg.args.emplace_back(int32_t{1});
-            } else if (tok == "false") {
-                msg.args.emplace_back(int32_t{0});
-            } else if (tok.find('.') != std::string::npos) {
-                try { msg.args.emplace_back(std::stof(tok)); } catch (...) {}
-            } else {
-                try { msg.args.emplace_back(static_cast<int32_t>(std::stoi(tok))); } catch (...) {}
+    msg.address = std::move(addr);
+    if (const auto* args = pr.value.get("args"); args && args->as_array()) {
+        for (const auto& item : *args->as_array()) {
+            if (item.is_string()) {
+                msg.args.emplace_back(item.as_string());
+            } else if (item.is_bool()) {
+                msg.args.emplace_back(int32_t{item.as_bool() ? 1 : 0});
+            } else if (item.is_number()) {
+                double d = item.as_double();
+                double iv = static_cast<double>(static_cast<int32_t>(d));
+                if (d == iv) msg.args.emplace_back(static_cast<int32_t>(d));
+                else msg.args.emplace_back(static_cast<float>(d));
             }
-            p = e;
         }
     }
     return msg;

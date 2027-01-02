@@ -51,13 +51,15 @@ int main(int argc, char** argv) {
     std::string lan_ip = plat->local_lan_ipv4();
     opendof::core::EuDOFEngine engine(std::move(plat), dry_run);
     engine.set_coexistence_mode(opendof::core::parse_coexistence_mode(coex_mode_str));
-    engine.start();
 
     opendof::profiles::ProfileRegistry profiles(profiles_dir);
     opendof::bridge::SurfaceBridge bridge(engine);
     opendof::adapters::OscUdpAdapter osc(bridge, osc_port, 0, &profiles);
     opendof::adapters::MidiMcuAdapter mcu(bridge, profiles);
-    opendof::adapters::WebWsAdapter web(bridge, engine, http_port, web_dir, &profiles);
+    opendof::adapters::WebWsAdapter web(bridge, engine, http_port, web_dir, &profiles, &mcu);
+    mcu.set_ports_changed_callback([&web](size_t count) {
+        web.broadcast_ws_event({"/bridge/midi_changed", {static_cast<int32_t>(count)}});
+    });
     bridge.set_devices_changed_callback([&web](size_t count) {
         web.broadcast_ws_event({"/bridge/devices_changed", {static_cast<int32_t>(count)}});
     });
@@ -67,6 +69,8 @@ int main(int argc, char** argv) {
         }
     });
 
+    // Bring up local Control Plane API, OSC, and MIDI ports IMMEDIATELY (<10ms) so native Menu Bar apps
+    // can connect and show live connection progress while Pro Tools cold-reads large sessions asynchronously!
     if (!osc.start()) {
         std::cerr << "[opendof-bridge] Failed to bind OSC UDP port " << osc_port << "\n";
         return 1;
@@ -80,7 +84,6 @@ int main(int argc, char** argv) {
         std::cerr << "[opendof-bridge] Failed to bind Web HTTP/WS port " << http_port << "\n";
         return 1;
     }
-
     auto coex = engine.coexistence_status();
     std::cout << "[opendof-bridge] Running (" << (dry_run ? "DRY-RUN" : "LIVE")
               << (headless ? ", HEADLESS" : "") << ")\n"
@@ -97,7 +100,9 @@ int main(int argc, char** argv) {
               << "  Coexistence Mode      : " << opendof::core::coexistence_mode_name(coex.mode)
               << " (EuControl=" << (coex.eucontrol_running ? "ON" : "OFF")
               << ", 0x71_suppressed=" << (coex.bank_link_write_suppressed ? "YES" : "NO") << ")\n"
-              << "  Host State            : " << opendof::core::host_state_name(engine.host_state()) << "\n";
+              << "  Host State            : " << opendof::core::host_state_name(engine.host_state()) << std::endl;
+
+    engine.start(/*async_connect=*/!dry_run);
 
     while (!g_stop.load()) {
         bridge.wait_and_flush_egress(16);

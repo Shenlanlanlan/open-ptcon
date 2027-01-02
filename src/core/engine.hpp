@@ -206,7 +206,7 @@ public:
     EuDOFEngine(std::unique_ptr<platform::IPlatform> platform, bool dry_run = false);
     ~EuDOFEngine() override;
 
-    bool start();
+    bool start(bool async_connect = false);
     void stop();
 
     // Live Pro Tools helpers (also usable directly by live verification harnesses).
@@ -326,6 +326,11 @@ private:
     bool confirm_assign_handle_live(const TrackKey& track, uint32_t hid, uint32_t gen);
     std::string label_for_fader_index(uint16_t idx) const;
     std::string format_fader_db(float norm) const;
+    void enqueue_touch_releases(const std::vector<TouchReleaseDecision>& releases);
+
+    // Lock acquisition order (strictly acyclic):
+    //   rpc_mu_ -> tcp_send_mu_ -> state_mu_ -> tables_mu_ -> pan_watch_mu_ -> tsil_mu_ -> raw_cb_mu_ -> cmd_mu_ -> live_meter_mu_ -> peer_cache_mu_
+    // Never invoke external callbacks (feedback_cb_) while holding any internal mutex.
 
     std::unique_ptr<platform::IPlatform> platform_;
     bool dry_run_{false};
@@ -398,7 +403,7 @@ private:
     std::atomic<bool> rpc_tainted_{false};
 
     int cb_listen_fd_{-1};
-    int cb_conn_fd_{-1};
+    std::atomic<int> cb_conn_fd_{-1};
     std::mutex cb_ready_mu_;
     std::condition_variable cb_ready_cv_;
     bool cb_connected_{false};
@@ -433,6 +438,8 @@ private:
     std::atomic<bool> cb_alive_{false};
     std::atomic<bool> refresh_requested_{false};
     std::atomic<int64_t> last_0015_mono_ms_{0};
+    int64_t next_focus_poll_ms_{0};
+    // Protected by state_mu_:
     std::string last_daw_focus_pid_;
     std::string last_daw_leftmost_pid_;
     std::string last_daw_attention_pid_;
