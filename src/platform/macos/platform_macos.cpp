@@ -5,12 +5,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dns_sd.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <regex>
-#include <signal.h>
 #include <sstream>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -36,32 +36,47 @@ std::string trim(const std::string& s) {
     return s.substr(first, last - first + 1);
 }
 
+// Native macOS Bonjour registration via libSystem <dns_sd.h> (ZERO child dns-sd process!).
+// Because registration is bound to an in-process mDNSResponder socket, even SIGKILL or sudden crash
+// causes the macOS kernel to close the socket and instantly unregister the service (<1ms),
+// preventing ghost callback ports that make Pro Tools flash red on its EUCON indicator!
 class MacOsMdnsRegistration final : public MdnsRegistration {
 public:
-    explicit MacOsMdnsRegistration(pid_t pid) : pid_(pid) {}
+    explicit MacOsMdnsRegistration(DNSServiceRef ref) : ref_(ref) {}
     ~MacOsMdnsRegistration() override { stop(); }
 
     void stop() override {
-        if (pid_ > 0) {
-            kill(pid_, SIGTERM);
-            int status = 0;
-            for (int i = 0; i < 15; ++i) {
-                pid_t r = waitpid(pid_, &status, WNOHANG);
-                if (r == pid_ || r < 0) {
-                    pid_ = -1;
-                    return;
-                }
-                usleep(20000);
-            }
-            kill(pid_, SIGKILL);
-            waitpid(pid_, &status, 0);
-            pid_ = -1;
+        if (ref_) {
+            DNSServiceRefDeallocate(ref_);
+            ref_ = nullptr;
         }
     }
 
 private:
-    pid_t pid_{-1};
+    DNSServiceRef ref_{nullptr};
 };
+
+struct BrowseCtx {
+    std::string found_mac;
+};
+
+void DNSSD_API on_browse_reply(DNSServiceRef /*sdRef*/,
+                               DNSServiceFlags /*flags*/,
+                               uint32_t /*interfaceIndex*/,
+                               DNSServiceErrorType errorCode,
+                               const char* serviceName,
+                               const char* /*regtype*/,
+                               const char* /*replyDomain*/,
+                               void* context) {
+    if (errorCode != kDNSServiceErr_NoError || !serviceName || !context) return;
+    auto* ctx = static_cast<BrowseCtx*>(context);
+    if (!ctx->found_mac.empty()) return;
+    static const std::regex mac_re(R"(([0-9A-F]{2}(?:-[0-9A-F]{2}){5}))");
+    std::cmatch m;
+    if (std::regex_search(serviceName, m, mac_re)) {
+        ctx->found_mac = m[1].str();
+    }
+}
 
 class MacOsPlatform final : public IPlatform {
 public:
@@ -124,38 +139,29 @@ public:
         info.service_type = "_EuDOF-" + clean_host + "._tcp";
         info.host_mac_id = "00-00-00-00-00-00";
 
-        // Briefly browse `_EuDOF-<LocalHostName>._tcp` to capture Pro Tools' advertised Host_ID MAC string.
-        int pipefd[2];
-        if (pipe(pipefd) == 0) {
-            pid_t pid = fork();
-            if (pid == 0) {
-                close(pipefd[0]);
-                dup2(pipefd[1], STDOUT_FILENO);
-                close(pipefd[1]);
-                execlp("dns-sd", "dns-sd", "-B", info.service_type.c_str(), "local.", nullptr);
-                _exit(127);
-            } else if (pid > 0) {
-                close(pipefd[1]);
-                usleep(450000);
-                kill(pid, SIGTERM);
-                std::string browse_out;
-                char buf[512];
-                ssize_t n = 0;
-                while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-                    browse_out.append(buf, static_cast<size_t>(n));
+        // Native in-process Bonjour browse (<dns_sd.h>, zero subprocesses!) to read Pro Tools' Host_ID MAC string.
+        BrowseCtx ctx;
+        DNSServiceRef bref = nullptr;
+        if (DNSServiceBrowse(&bref, 0, kDNSServiceInterfaceIndexAny,
+                             info.service_type.c_str(), "local.", &on_browse_reply, &ctx) == kDNSServiceErr_NoError &&
+            bref != nullptr) {
+            int fd = DNSServiceRefSockFD(bref);
+            const int64_t deadline = monotonic_ms() + 450;
+            while (ctx.found_mac.empty()) {
+                int64_t rem = deadline - monotonic_ms();
+                if (rem <= 0) break;
+                pollfd pfd{fd, POLLIN, 0};
+                int pr = ::poll(&pfd, 1, static_cast<int>(rem));
+                if (pr > 0 && (pfd.revents & POLLIN)) {
+                    if (DNSServiceProcessResult(bref) != kDNSServiceErr_NoError) break;
+                } else {
+                    break;
                 }
-                close(pipefd[0]);
-                int st = 0;
-                waitpid(pid, &st, 0);
-                const std::regex mac_re(R"(([0-9A-F]{2}(?:-[0-9A-F]{2}){5}))");
-                std::smatch m;
-                if (std::regex_search(browse_out, m, mac_re)) {
-                    info.host_mac_id = m[1].str();
-                }
-            } else {
-                close(pipefd[0]);
-                close(pipefd[1]);
             }
+            DNSServiceRefDeallocate(bref);
+        }
+        if (!ctx.found_mac.empty()) {
+            info.host_mac_id = ctx.found_mac;
         }
         return info;
     }
@@ -166,30 +172,40 @@ public:
         uint16_t port,
         const std::string& host_mac_id,
         uint32_t orb_num) const override {
-        pid_t pid = fork();
-        if (pid == 0) {
-            const std::string port_s = std::to_string(port);
-            const std::string host_kv = "Host_ID=" + host_mac_id;
-            const std::string net_kv = "NET_ADDR=127.0.0.1:" + port_s;
-            const std::string orb_kv = "ORB=" + std::to_string(orb_num);
-            const std::string rp_kv = "RP=" + std::to_string(port + 1);
-            freopen("/dev/null", "w", stdout);
-            freopen("/dev/null", "w", stderr);
-            execlp("dns-sd", "dns-sd", "-R",
-                   service_name.c_str(),
-                   service_type.c_str(),
-                   "local.",
-                   port_s.c_str(),
-                   "EuCon_BE_Ver=2",
-                   host_kv.c_str(),
-                   "IP_Address=127.0.0.1",
-                   net_kv.c_str(),
-                   orb_kv.c_str(),
-                   rp_kv.c_str(),
-                   nullptr);
-            _exit(127);
+        TXTRecordRef txt;
+        char txt_buf[256];
+        TXTRecordCreate(&txt, sizeof(txt_buf), txt_buf);
+
+        auto add_kv = [&](const char* k, const std::string& v) {
+            TXTRecordSetValue(&txt, k, static_cast<uint8_t>(v.size()), v.data());
+        };
+        const std::string port_s = std::to_string(port);
+        add_kv("EuCon_BE_Ver", "2");
+        add_kv("Host_ID", host_mac_id);
+        add_kv("IP_Address", "127.0.0.1");
+        add_kv("NET_ADDR", "127.0.0.1:" + port_s);
+        add_kv("ORB", std::to_string(orb_num));
+        add_kv("RP", std::to_string(port + 1));
+
+        DNSServiceRef ref = nullptr;
+        DNSServiceErrorType err = DNSServiceRegister(
+            &ref,
+            0,
+            kDNSServiceInterfaceIndexAny,
+            service_name.c_str(),
+            service_type.c_str(),
+            "local.",
+            nullptr,
+            htons(port),
+            TXTRecordGetLength(&txt),
+            TXTRecordGetBytesPtr(&txt),
+            nullptr,
+            nullptr);
+        TXTRecordDeallocate(&txt);
+        if (err != kDNSServiceErr_NoError || !ref) {
+            return std::make_unique<MacOsMdnsRegistration>(nullptr);
         }
-        return std::make_unique<MacOsMdnsRegistration>(pid);
+        return std::make_unique<MacOsMdnsRegistration>(ref);
     }
 
     std::filesystem::path user_data_dir() const override {
