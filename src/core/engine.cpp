@@ -118,13 +118,15 @@ bool EuDOFEngine::start() {
 }
 
 void EuDOFEngine::teardown_live_connection() {
+    conn_active_.store(false);
     cb_alive_.store(false);
+    cb_ready_cv_.notify_all();
     if (mdns_reg_) {
         mdns_reg_->stop();
         mdns_reg_.reset();
     }
     if (cb_conn_fd_ >= 0) { ::shutdown(cb_conn_fd_, SHUT_RDWR); ::close(cb_conn_fd_); cb_conn_fd_ = -1; }
-    if (cb_listen_fd_ >= 0) { ::close(cb_listen_fd_); cb_listen_fd_ = -1; }
+    if (cb_listen_fd_ >= 0) { ::shutdown(cb_listen_fd_, SHUT_RDWR); ::close(cb_listen_fd_); cb_listen_fd_ = -1; }
     if (udp_fd_ >= 0) { ::close(udp_fd_); udp_fd_ = -1; }
     {
         std::lock_guard<std::mutex> lk(tcp_send_mu_);
@@ -171,6 +173,7 @@ void EuDOFEngine::teardown_live_connection() {
 
 void EuDOFEngine::stop() {
     if (!running_.exchange(false)) return;
+    conn_active_.store(false);
     send_queue_.stop();
     // Stop mDNS & shutdown sockets FIRST so supervisor/callback threads wake up immediately (<5ms)
     // and dns-sd is NEVER orphaned even if an RPC was in flight!
@@ -364,6 +367,7 @@ void EuDOFEngine::resolve_transport_commands_live(const std::vector<std::pair<ui
 }
 
 bool EuDOFEngine::connect_and_attach_live() {
+    conn_active_.store(true);
     auto port_opt = platform_->find_protools_eudof_port();
     if (!port_opt.has_value()) {
         set_host_state(HostState::WaitingProTools);
@@ -570,12 +574,14 @@ std::optional<wire::DofFrame> EuDOFEngine::rpc_call(const std::vector<uint8_t>& 
 
 void EuDOFEngine::callback_server_loop(int listen_fd, uint64_t epoch) {
     int cfd = -1;
-    while (running_.load() && topology_.identity().conn_epoch == epoch) {
+    while (running_.load() && conn_active_.load() && topology_.identity().conn_epoch == epoch) {
         pollfd pfd{listen_fd, POLLIN, 0};
         int pr = ::poll(&pfd, 1, 100);
         if (pr <= 0) continue;
+        if (pfd.revents & (POLLNVAL | POLLERR | POLLHUP)) return;
         cfd = ::accept(listen_fd, nullptr, nullptr);
         if (cfd >= 0) break;
+        if (!conn_active_.load()) return;
     }
     if (cfd < 0) return;
 
@@ -593,10 +599,11 @@ void EuDOFEngine::callback_server_loop(int listen_fd, uint64_t epoch) {
         return send_all_fd(cfd, ack.data(), ack.size());
     };
 
-    while (running_.load() && topology_.identity().conn_epoch == epoch) {
+    while (running_.load() && conn_active_.load() && topology_.identity().conn_epoch == epoch) {
         pollfd pfd{cfd, POLLIN, 0};
         int pr = ::poll(&pfd, 1, 100);
         if (pr <= 0) continue;
+        if (pfd.revents & (POLLNVAL | POLLERR)) break;
         ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
         if (n <= 0) break;
         std::string ferr;
@@ -613,7 +620,7 @@ void EuDOFEngine::callback_server_loop(int listen_fd, uint64_t epoch) {
 
 void EuDOFEngine::keepalive_loop(uint64_t epoch) {
     auto next_t = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-    while (running_.load() && topology_.identity().conn_epoch == epoch && !rpc_tainted_.load()) {
+    while (running_.load() && conn_active_.load() && topology_.identity().conn_epoch == epoch && !rpc_tainted_.load()) {
         auto now = std::chrono::steady_clock::now();
         if (now < next_t) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -631,10 +638,11 @@ void EuDOFEngine::keepalive_loop(uint64_t epoch) {
 
 void EuDOFEngine::udp_meter_loop(int udp_fd, uint64_t epoch) {
     uint8_t buf[65535];
-    while (running_.load() && topology_.identity().conn_epoch == epoch) {
+    while (running_.load() && conn_active_.load() && topology_.identity().conn_epoch == epoch) {
         pollfd pfd{udp_fd, POLLIN, 0};
         int pr = ::poll(&pfd, 1, 50);
         if (pr <= 0) continue;
+        if (pfd.revents & (POLLNVAL | POLLERR | POLLHUP)) break;
         ssize_t n = ::recvfrom(udp_fd, buf, sizeof(buf), 0, nullptr, nullptr);
         if (n <= 0) continue;
         int64_t now_ms = platform_->monotonic_ms();

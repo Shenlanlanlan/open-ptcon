@@ -446,6 +446,7 @@ private:
     std::thread supervisor_thread_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> conn_active_{false};
 };
 
 }  // namespace opendof::core
