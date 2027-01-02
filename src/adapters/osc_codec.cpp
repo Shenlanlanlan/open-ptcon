@@ -444,6 +444,21 @@ std::vector<OscMessage> bridge_action_to_osc(const bridge::BridgeAction& action)
         case bridge::ControlParam::TransportLoop:
             out.push_back({"/transport/loop", {int32_t{action.bool_val ? 1 : 0}}});
             break;
+        case bridge::ControlParam::PanParamNotify:
+            out.push_back({"/panner/param", {
+                static_cast<int32_t>(action.bank_slot_index),
+                action.text_val,
+                action.int_val,
+                static_cast<int32_t>(action.sub_slot_index),
+                action.extra_text
+            }});
+            break;
+        case bridge::ControlParam::DawFocusNotify:
+            out.push_back({"/panner/focus", {action.int_val, action.text_val}});
+            break;
+        case bridge::ControlParam::TracksUpdatedNotify:
+            out.push_back({"/panner/tracks_updated", {action.int_val}});
+            break;
         default:
             break;
     }

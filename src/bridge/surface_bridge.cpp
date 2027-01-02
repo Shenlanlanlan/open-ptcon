@@ -353,6 +353,7 @@ void SurfaceBridge::send_full_snapshot(const std::string& device_id) {
 
 void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
     if (ev.kind == core::HostFeedbackEvent::Kind::TracksUpdated) {
+        auto trks = engine_.tracks();
         std::vector<std::string> dev_ids;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -360,7 +361,19 @@ void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
                 sync_device_upstream_subscriptions_locked(dev);
                 dev.cfg.device_view_rev += 1;
                 dev_ids.push_back(dev_id);
+
+                BridgeAction tu;
+                tu.device_id = dev_id;
+                tu.source = ActionSource::HostFeedback;
+                tu.op_kind = ActionOpKind::StateNotify;
+                tu.target_mode = TargetMode::BridgeSystem;
+                tu.param = ControlParam::TracksUpdatedNotify;
+                tu.int_val = static_cast<int32_t>(trks.size());
+                tu.timestamp_ms = ev.event_mono_ms;
+                dev.egress.push_reliable(std::move(tu));
             }
+            egress_dirty_ = true;
+            egress_cv_.notify_one();
         }
         for (const auto& id : dev_ids) {
             send_full_snapshot(id);
@@ -389,10 +402,47 @@ void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
                     moved_devs.push_back(dev_id);
                 }
             }
+            // Also notify clients (e.g. Web Surround Panner "Follow Pro Tools Focus") of live DAW focus!
+            for (auto& [dev_id, dev] : devices_) {
+                BridgeAction fa;
+                fa.device_id = dev_id;
+                fa.source = ActionSource::HostFeedback;
+                fa.op_kind = ActionOpKind::StateNotify;
+                fa.target_mode = TargetMode::BridgeSystem;
+                fa.param = ControlParam::DawFocusNotify;
+                fa.int_val = static_cast<int32_t>(ev.track_index);
+                fa.text_val = ev.display_text;
+                fa.timestamp_ms = ev.event_mono_ms;
+                dev.egress.push_reliable(std::move(fa));
+            }
+            egress_dirty_ = true;
+            egress_cv_.notify_one();
         }
         for (const auto& id : moved_devs) {
             send_full_snapshot(id);
         }
+        return;
+    }
+
+    if (ev.kind == core::HostFeedbackEvent::Kind::PanParamChanged) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& [dev_id, dev] : devices_) {
+            BridgeAction a;
+            a.device_id = dev_id;
+            a.source = ActionSource::HostFeedback;
+            a.op_kind = ActionOpKind::StateNotify;
+            a.target_mode = TargetMode::BridgeSystem;
+            a.param = ControlParam::PanParamNotify;
+            a.bank_slot_index = ev.track_index;
+            a.int_val = static_cast<int32_t>(ev.raw_int);
+            a.sub_slot_index = ev.max_val;
+            a.text_val = ev.switch_name;
+            a.extra_text = ev.display_text;
+            a.timestamp_ms = ev.event_mono_ms;
+            dev.egress.push_continuous("panp:" + std::to_string(ev.track_index) + ":" + ev.switch_name, std::move(a));
+        }
+        egress_dirty_ = true;
+        egress_cv_.notify_one();
         return;
     }
 

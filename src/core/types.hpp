@@ -66,6 +66,7 @@ struct TrackSnapshot {
     std::string track_number;
     std::string track_type;
     std::string channel_format;
+    std::string output_routing;
     std::string color_hex;
     std::map<uint32_t, ControlHandle> roles;   // 0x0067 PT role index -> handle
     std::map<uint32_t, ControlHandle> p23_map; // p23 function -> handle
@@ -183,6 +184,9 @@ struct PluginParamInfo {
     uint32_t handle_id{0};
     uint32_t handle_gen{0};
     uint32_t tsil_id{0};
+    std::string vt_guid;
+    uint32_t max_val{0};
+    std::vector<std::string> choices;
     std::string display;
     std::string short_display;
     float fval{0.0f};

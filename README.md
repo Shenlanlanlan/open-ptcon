@@ -54,7 +54,7 @@ Tested live against **Pro Tools 2026.4** on macOS (isolated temporary sessions, 
 | **Automation Mode / 自动化模式** | Read & set track Automation Mode (`Off`, `Read`, `Write`, `Touch`, `Latch`, `Touch/Latch`) via `role=19` + 12-entry table | `Off → Touch → Read` confirmed by live `0x002F` readback |
 | **AAX Plugins / AAX 插件全控** | Headless plugin catalog browsing (45 categories), mount/unmount on slots A–J, read all parameters & live `TSIL` display strings, relative parameter nudge, bypass toggle (`prim=9` active LED), plugin window open/close (`Attr 80`) | Mounted `Dyn3 Compressor/Limiter`, nudged `Threshold` `-24.0 dB → -24.2 dB`, Bypass ON/OFF verified (`43–74 ms`), clean unmount |
 | **Sends (A–J) & I/O Routing / 发送与路由** | Enumerate physical I/O & bus choices, assign Sends/Inputs/Outputs (no blind retry on timeout), list active sends, adjust send levels with `TSIL` readback | 7 physical + 53 buses enumerated; Send A assigned to bus in **695.8 ms** (zero timeout), level nudge verified |
-| **Pan & 3D Surround / 声像与三维全景** | Mono/Stereo Pan (`mode=5` with mandatory Touch) & 3D Surround/Atmos XYZ path (`p23=56` + Height) | Live mono Pan verified `100 (C) → 35 (-65% L) → 100 (C)` via OSC + `TSIL` |
+| **Pan & 3D Surround / 声像与三维全景** | Mono/Stereo Pan (`mode=5` with mandatory Touch), 1:1 Pro Tools dual L/R Surround & Dolby Atmos 3D Panner (`/panner`), Link/Inverse switches, Height Mode, Zone Mask, Size/Divergence lock guard, live `TSIL` streaming + `0x002F` cold-readback | Live verified on Pro Tools 2026.4 Mono 7.1.2 Bed & Stereo Atmos Objects (bidirectional XY puck + all 13/30 parameters) |
 
 ---
 
@@ -82,6 +82,7 @@ Prerequisites:
 ./build/opendof-bridge --osc-port 9000 --http-port 8080 --web-dir web-test
 ```
 - **Browser Virtual Mixer**: `http://127.0.0.1:8080`
+- **Pro Tools 1:1 Surround / Atmos 3D Panner**: `http://127.0.0.1:8080/panner`
 - **Phone OSC Apps** (e.g. TouchOSC / Open Stage Control on the same Wi-Fi): point UDP OSC host to the LAN IP printed on startup, port `9000`, and send `/sync 1` to receive an immediate bank snapshot.
 
 ---

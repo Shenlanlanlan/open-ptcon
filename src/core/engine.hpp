@@ -31,12 +31,16 @@ struct HostFeedbackEvent {
         SwitchChanged,
         MeterChanged,
         TransportChanged,
-        DawFocusChanged
+        DawFocusChanged,
+        PanParamChanged
     } kind{Kind::HostStateChanged};
 
     HostState host_state{HostState::WaitingProTools};
     TrackKey track;
+    uint32_t track_index{0};
     float value_norm{0.0f};
+    uint32_t raw_int{0};
+    uint32_t max_val{0};
     std::string display_text;
     std::string switch_name;
     bool bool_value{false};
@@ -89,6 +93,21 @@ public:
         (void)track; (void)mode_name_or_idx; return {};
     }
     virtual std::vector<PluginParamInfo> get_pan_params(const TrackKey& track) { (void)track; return {}; }
+    virtual bool set_pan_2d_touch(const TrackKey& track, bool touch_on, const std::string& channel = "auto") {
+        (void)track; (void)touch_on; (void)channel; return false;
+    }
+    virtual bool set_pan_2d_xy(const TrackKey& track, int32_t x_0_100, int32_t y_0_100,
+                               bool auto_touch = false, const std::string& channel = "auto") {
+        (void)track; (void)x_0_100; (void)y_0_100; (void)auto_touch; (void)channel; return false;
+    }
+    virtual bool set_pan_param_touch(const TrackKey& track, const std::string& param_name, bool touch_on) {
+        (void)track; (void)param_name; (void)touch_on; return false;
+    }
+    virtual PluginActionResult set_pan_param_value(const TrackKey& track, const std::string& param_name,
+                                                   uint32_t raw_val, bool auto_touch = true,
+                                                   bool allow_size_zero = false) {
+        (void)track; (void)param_name; (void)raw_val; (void)auto_touch; (void)allow_size_zero; return {};
+    }
     virtual std::vector<PluginSlotInfo> list_track_plugins(const TrackKey& track) { (void)track; return {}; }
     virtual std::vector<PluginParamInfo> get_plugin_parameters(const TrackKey& track, uint32_t slot_index) {
         (void)track; (void)slot_index; return {};
@@ -186,6 +205,13 @@ public:
     std::optional<std::string> read_automation_mode(const TrackKey& track) override;
     AutoModeResult set_automation_mode(const TrackKey& track, const std::string& mode_name_or_idx) override;
     std::vector<PluginParamInfo> get_pan_params(const TrackKey& track) override;
+    bool set_pan_2d_touch(const TrackKey& track, bool touch_on, const std::string& channel = "auto") override;
+    bool set_pan_2d_xy(const TrackKey& track, int32_t x_0_100, int32_t y_0_100,
+                       bool auto_touch = false, const std::string& channel = "auto") override;
+    bool set_pan_param_touch(const TrackKey& track, const std::string& param_name, bool touch_on) override;
+    PluginActionResult set_pan_param_value(const TrackKey& track, const std::string& param_name,
+                                           uint32_t raw_val, bool auto_touch = true,
+                                           bool allow_size_zero = false) override;
     std::vector<PluginSlotInfo> list_track_plugins(const TrackKey& track) override;
     std::vector<PluginParamInfo> get_plugin_parameters(const TrackKey& track, uint32_t slot_index) override;
     PluginActionResult set_plugin_param_delta(const TrackKey& track, uint32_t slot_index,
@@ -279,6 +305,27 @@ private:
     std::vector<wire::ValueTableEntry> vol_table_;
     std::string auto_table_guid_;
     std::vector<wire::ValueTableEntry> auto_table_;
+    std::map<std::string, std::vector<wire::ValueTableEntry>> all_tables_;
+
+    // Watched panner parameters (for real-time Pro Tools TSIL -> Web Panner sync!)
+    struct WatchedPanParam {
+        TrackKey track;
+        uint32_t track_index{0};
+        std::string name;
+        uint32_t handle_id{0};
+        uint32_t handle_gen{0};
+        uint32_t tsil_id{0};
+        std::string vt_guid;
+        uint32_t max_val{100};
+    };
+    mutable std::mutex pan_watch_mu_;
+    std::map<TrackKey, std::vector<PluginParamInfo>> cached_pan_params_;
+    std::map<uint32_t, WatchedPanParam> watched_pan_by_tsil_;
+    uint32_t pan_subblock_slot_base_{0};
+    uint32_t active_pan_blk_hid_{0};
+    uint32_t active_pan_blk_gen_{0};
+    // Dry-run simulated surround panner state per track
+    std::map<TrackKey, std::vector<PluginParamInfo>> dry_pan_params_;
 
     // Live TSIL (0x0000) parameter state cache & recent 0x0046 raw callback ring
     mutable std::mutex tsil_mu_;

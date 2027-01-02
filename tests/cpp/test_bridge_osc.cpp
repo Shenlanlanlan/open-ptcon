@@ -121,6 +121,37 @@ int main() {
         EXPECT_EQ(sl->sub_slot_index, 0u);
         EXPECT_TRUE(sb.handle_device_action(*sl));
 
+        // Surround / Atmos 7.1.2 Panner: params, XY drag, Size > 0 Divergence guard, and live PanParamNotify!
+        auto atmos_trk = engine.tracks()[12].key;  // "Atmos Bed" (7.1.2)
+        auto pparams = engine.get_pan_params(atmos_trk);
+        EXPECT_TRUE(pparams.size() >= 12u);
+        sb.flush_egress();
+        rx_web.clear();
+        EXPECT_TRUE(engine.set_pan_2d_xy(atmos_trk, 25, 80, true));
+        sb.flush_egress();
+        EXPECT_TRUE(!rx_web.empty());
+        EXPECT_TRUE(rx_web[0].param == bridge::ControlParam::PanParamNotify);
+
+        auto sz_res = engine.set_pan_param_value(atmos_trk, "Size", 40, true, false);
+        EXPECT_TRUE(sz_res.ok);
+        auto div_blocked = engine.set_pan_param_value(atmos_trk, "Front Divergence", 50, true, false);
+        EXPECT_TRUE(!div_blocked.ok);
+        EXPECT_EQ(div_blocked.status, "blocked_by_size");
+        auto sz_zero = engine.set_pan_param_value(atmos_trk, "Size", 0, true, false);
+        EXPECT_TRUE(sz_zero.ok);
+        auto div_ok = engine.set_pan_param_value(atmos_trk, "Front Divergence", 50, true, false);
+        EXPECT_TRUE(div_ok.ok);
+
+        // Stereo Atmos Object (Track 13): independent Left/Right XY & per-channel Size lock!
+        auto st_obj = engine.tracks()[13].key;
+        auto st_params = engine.get_pan_params(st_obj);
+        EXPECT_EQ(st_params.size(), 30u);
+        EXPECT_TRUE(engine.set_pan_2d_xy(st_obj, 20, 75, true, "left"));
+        EXPECT_TRUE(engine.set_pan_2d_xy(st_obj, 80, 60, true, "right"));
+        EXPECT_TRUE(engine.set_pan_param_value(st_obj, "Left Size", 30, true, false).ok);
+        EXPECT_EQ(engine.set_pan_param_value(st_obj, "Left Front Divergence", 40, true, false).status, "blocked_by_size");
+        EXPECT_TRUE(engine.set_pan_param_value(st_obj, "Right Front Divergence", 40, true, false).ok);
+
         engine.stop();
     }
 

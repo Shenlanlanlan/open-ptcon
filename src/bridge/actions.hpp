@@ -39,6 +39,9 @@ enum class ControlParam {
     FaderTouch,
     Pan,
     Pan3D,       // Multi-axis gesture (x, y, z, optional div, lfe)
+    PanParamNotify,
+    DawFocusNotify,
+    TracksUpdatedNotify,
     Mute,
     Solo,
     Select,
@@ -83,6 +86,7 @@ struct BridgeAction {
     int32_t int_val{0};
     uint32_t sub_slot_index{0};
     std::string text_val;
+    std::string extra_text;
     core::MeterAvailability meter_avail{core::MeterAvailability::Unavailable};
     bool capacitive_touch{true};
     int64_t timestamp_ms{0};

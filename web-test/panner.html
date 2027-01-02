@@ -1,0 +1,1187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>open-ptcon Pro Tools 环绕声 / Atmos 声像器</title>
+<style>
+  :root {
+    --bg: #13161b;
+    --chassis: #1c212a;
+    --panel: #232934;
+    --well: #0f1319;
+    --border: #323b4b;
+    --text: #e6ebf2;
+    --muted: #8a97aa;
+    --cyan: #38bdf8;
+    --amber: #f59e0b;
+    --purple: #a78bfa;
+    --green: #34d399;
+    --btn: #2a3240;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", monospace;
+    background: var(--bg);
+    color: var(--text);
+    margin: 0;
+    padding: 8px;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .wrap { max-width: 920px; margin: 0 auto; }
+
+  /* Compact top toolbar */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    background: var(--chassis); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 9px; margin-bottom: 8px; font-size: 11px;
+  }
+  .topbar strong { font-size: 12px; color: #f1f5f9; }
+  .pill {
+    padding: 2px 7px; border-radius: 999px; background: var(--well);
+    border: 1px solid var(--border); font-size: 10px; color: var(--muted);
+  }
+  .pill.ready { color: var(--green); border-color: rgba(52,211,153,0.45); }
+  .pill.warn { color: var(--amber); border-color: rgba(245,158,11,0.45); }
+  select, button {
+    background: var(--btn); color: var(--text);
+    border: 1px solid var(--border); border-radius: 4px;
+    padding: 3px 7px; font-size: 11px; cursor: pointer;
+  }
+  select { min-width: 200px; max-width: 280px; }
+  button:hover { border-color: var(--cyan); }
+  button.on { background: #155e75; border-color: var(--cyan); color: #e0f2fe; }
+  button.on-amber { background: #78350f; border-color: var(--amber); color: #fef3c7; }
+  button.on-purple { background: #4c1d95; border-color: var(--purple); color: #ede9fe; }
+  a { text-decoration: none; }
+
+  /* Compact 1:1 Pro Tools Dual Side-by-Side Shell */
+  .pt-shell {
+    display: grid;
+    grid-template-columns: minmax(320px, 1fr) 128px minmax(320px, 1fr);
+    gap: 8px;
+    align-items: stretch;
+  }
+  @media (max-width: 820px) {
+    .pt-shell { grid-template-columns: 1fr; }
+  }
+
+  .pt-pane {
+    background: var(--chassis);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: opacity 0.15s ease, filter 0.15s ease;
+  }
+  .pt-pane.pane-left { border-top: 2px solid var(--cyan); }
+  .pt-pane.pane-right { border-top: 2px solid var(--amber); }
+  .pt-pane.disabled {
+    opacity: 0.25;
+    filter: grayscale(0.85);
+    pointer-events: none;
+  }
+
+  .pane-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; font-weight: 700;
+  }
+  .pane-hdr .tag-l { color: var(--cyan); }
+  .pane-hdr .tag-r { color: var(--amber); }
+  .pane-hdr small { font-weight: 400; color: var(--muted); font-size: 10px; font-family: ui-monospace, monospace; }
+
+  /* Compact upper stage: fixed 204px square XY pad + two 38px vertical faders */
+  .stage-row {
+    display: grid;
+    grid-template-columns: 1fr 38px 38px;
+    gap: 6px;
+    align-items: stretch;
+  }
+  .grid-col { display: flex; flex-direction: column; gap: 4px; align-items: center; }
+  .xy-box {
+    width: 100%; max-width: 224px; height: 210px;
+    background: var(--well); border: 1px solid var(--border); border-radius: 6px;
+    overflow: hidden; touch-action: none; position: relative;
+  }
+  .xy-box canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+
+  .h-axis {
+    width: 100%;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 4px;
+    padding: 2px 6px; display: flex; align-items: center; gap: 5px; font-size: 10px;
+  }
+  .h-axis .lbl { min-width: 30px; color: var(--muted); font-weight: 600; }
+  .h-axis input[type="range"] { flex: 1; touch-action: none; margin: 0; height: 14px; }
+  .h-axis .num { min-width: 30px; text-align: right; font-family: ui-monospace, monospace; color: var(--cyan); font-weight: 600; }
+  .pane-right .h-axis .num { color: var(--amber); }
+
+  .v-axis {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 4px;
+    padding: 4px 2px; display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    font-size: 9px;
+  }
+  .v-axis .lbl { color: var(--muted); font-weight: 700; }
+  .v-axis input[type="range"] {
+    writing-mode: vertical-lr; direction: rtl;
+    height: 196px; width: 18px; touch-action: none; margin: 2px 0;
+  }
+  .v-axis .num { font-family: ui-monospace, monospace; font-weight: 600; color: var(--cyan); font-size: 10px; }
+  .v-axis.z-axis .lbl, .v-axis.z-axis .num { color: var(--purple); }
+  .v-axis.z-axis input[type="range"] { accent-color: var(--purple); }
+  .pane-right .v-axis:not(.z-axis) .num { color: var(--amber); }
+  .pane-right input[type="range"] { accent-color: var(--amber); }
+  .pane-left input[type="range"] { accent-color: var(--cyan); }
+
+  /* Mode rows */
+  .mode-row {
+    display: flex; align-items: center; gap: 5px; font-size: 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 3px 5px;
+  }
+  .mode-row .mlbl { min-width: 40px; color: var(--muted); font-weight: 600; }
+  .seg { display: flex; flex: 1; gap: 2px; }
+  .seg button { flex: 1; padding: 2px 2px; font-size: 9.5px; }
+
+  /* Compact Lower Parameter Grid (2 columns) */
+  .knob-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .k-item {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 4px;
+    padding: 3px 6px; font-size: 10px;
+  }
+  .k-item.locked { opacity: 0.45; border-color: rgba(245,158,11,0.45); }
+  .k-item.na { opacity: 0.28; pointer-events: none; }
+  .k-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1px; }
+  .k-top .klbl { color: #cbd5e1; font-weight: 600; }
+  .k-top .kval { font-family: ui-monospace, monospace; color: var(--cyan); font-weight: 600; }
+  .pane-right .k-top .kval { color: var(--amber); }
+  .k-ctrl { display: flex; align-items: center; gap: 3px; }
+  .k-ctrl input[type="range"] { flex: 1; touch-action: none; margin: 0; height: 14px; }
+  .k-ctrl button { padding: 0 4px; font-size: 9px; line-height: 15px; }
+
+  .lock-bar {
+    display: none; background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.5);
+    color: #fde68a; border-radius: 4px; padding: 3px 6px; font-size: 10px;
+    justify-content: space-between; align-items: center;
+  }
+  .lock-bar.show { display: flex; }
+
+  /* Center Link Spine */
+  .pt-spine {
+    background: var(--chassis); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 6px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .spine-title {
+    text-align: center; font-size: 10px; font-weight: 700; color: var(--muted);
+    letter-spacing: 0.4px; text-transform: uppercase;
+  }
+  .spine-btns { display: flex; flex-direction: column; gap: 4px; }
+  .spine-btns.disabled { opacity: 0.26; pointer-events: none; }
+  .spine-btns button {
+    width: 100%; padding: 5px 5px; font-size: 10px; font-weight: 600;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .cube-mini {
+    width: 100%; height: 112px;
+    background: var(--well); border: 1px solid var(--border); border-radius: 6px;
+    overflow: hidden;
+  }
+  .cube-mini canvas { width: 100%; height: 100%; display: block; }
+  .quick-col { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+  .quick-col button { padding: 3px 2px; font-size: 9.5px; }
+
+  /* Compact Bottom Drawer */
+  .bottom-box {
+    margin-top: 8px; background: var(--chassis); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 9px;
+  }
+  .bottom-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; font-weight: 600; color: #cbd5e1;
+  }
+  .raw-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 5px;
+    margin-top: 6px;
+  }
+  #log {
+    margin-top: 6px; background: var(--well); border: 1px solid var(--border); border-radius: 4px;
+    height: 54px; overflow-y: auto; padding: 4px 6px; font-size: 10px;
+    color: #9fb0c7; white-space: pre-wrap; font-family: ui-monospace, monospace;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <a href="/"><button>← 调音台</button></a>
+    <strong>Pro Tools 声像器</strong>
+    <span class="pill" id="wsState">CONNECTING</span>
+    <select id="trackSelect" onchange="selectTrack(parseInt(this.value,10))"></select>
+    <span class="pill" id="fmtBadge">-</span>
+    <button id="followBtn" class="on" onclick="toggleFollowFocus()">跟随焦点: ON</button>
+    <button onclick="refreshAll()">刷新</button>
+    <span class="pill" id="diagBadge" style="margin-left:auto">diag: -</span>
+  </div>
+
+  <!-- 1:1 Compact Pro Tools Dual Panner -->
+  <div class="pt-shell">
+    <!-- LEFT / MONO PANE -->
+    <div class="pt-pane pane-left" id="paneLeft">
+      <div class="pane-hdr">
+        <span class="tag-l" id="hdrLeft">LEFT / MONO</span>
+        <small id="hudL">F:0 · F/R:100 · Z:0</small>
+      </div>
+
+      <div class="stage-row">
+        <div class="grid-col">
+          <div class="xy-box"><canvas id="xyCanvasL"></canvas></div>
+          <div class="h-axis" id="rowFrontL">
+            <span class="lbl">Front</span>
+            <input type="range" id="slFrontL" min="0" max="200" value="100" />
+            <span class="num" id="valFrontL">0</span>
+          </div>
+          <div class="h-axis" id="rowRearL">
+            <span class="lbl">Rear</span>
+            <input type="range" id="slRearL" min="0" max="200" value="100" />
+            <span class="num" id="valRearL">0</span>
+          </div>
+        </div>
+
+        <div class="v-axis" id="colFrL">
+          <span class="lbl">F/R</span>
+          <input type="range" id="slFrL" min="0" max="200" value="200" />
+          <span class="num" id="valFrL">100</span>
+        </div>
+
+        <div class="v-axis z-axis" id="colHeightL">
+          <span class="lbl">Z</span>
+          <input type="range" id="slHeightL" min="0" max="100" value="0" />
+          <span class="num" id="valHeightL">0</span>
+        </div>
+      </div>
+
+      <div class="mode-row"><span class="mlbl">Height</span><div class="seg" id="hmSegL"></div></div>
+      <div class="mode-row"><span class="mlbl">Zones</span><div class="seg" id="zmSegL"></div></div>
+
+      <div class="lock-bar" id="lockBarL">
+        <span>⚠ Size&gt;0 扩散锁定</span>
+        <button class="on-amber" onclick="unlockSize('left')">Size归零</button>
+      </div>
+
+      <div class="knob-grid" id="knobsL"></div>
+    </div>
+
+    <!-- CENTER LINK SPINE -->
+    <div class="pt-spine">
+      <div class="spine-title">Link</div>
+      <div class="spine-btns" id="spineBtns">
+        <button id="btnLink" onclick="toggleNamedSwitch('Link')"><span>🔗 Link</span><span id="stLink">-</span></button>
+        <button id="btnInvPan" onclick="toggleNamedSwitch('Inverse Pan')"><span>↔ Front</span><span id="stInvPan">-</span></button>
+        <button id="btnInvFR" onclick="toggleNamedSwitch('Front/Rear Inverse')"><span>↕ F/R</span><span id="stInvFR">-</span></button>
+        <button id="btnInvRear" onclick="toggleNamedSwitch('Rear Inverse')"><span>⇄ Rear</span><span id="stInvRear">-</span></button>
+      </div>
+
+      <div class="spine-title">3D 透视</div>
+      <div class="cube-mini"><canvas id="cubeCanvas"></canvas></div>
+
+      <div class="spine-title">快捷定位</div>
+      <div class="quick-col">
+        <button onclick="quickPreset('front_center')">前中 C</button>
+        <button onclick="quickPreset('room_center')">房中 ◎</button>
+        <button onclick="quickPreset('wide_front')">前宽L/R</button>
+        <button onclick="quickPreset('rear_center')">后中 Rc</button>
+        <button onclick="quickPreset('ceiling')">顶 Z=100</button>
+        <button onclick="quickPreset('floor')">地 Z=0</button>
+      </div>
+    </div>
+
+    <!-- RIGHT PANE (Greyed out on Mono tracks) -->
+    <div class="pt-pane pane-right disabled" id="paneRight">
+      <div class="pane-hdr">
+        <span class="tag-r" id="hdrRight">RIGHT (单声道置灰)</span>
+        <small id="hudR">F:0 · F/R:100 · Z:0</small>
+      </div>
+
+      <div class="stage-row">
+        <div class="grid-col">
+          <div class="xy-box"><canvas id="xyCanvasR"></canvas></div>
+          <div class="h-axis" id="rowFrontR">
+            <span class="lbl">Front</span>
+            <input type="range" id="slFrontR" min="0" max="200" value="100" />
+            <span class="num" id="valFrontR">0</span>
+          </div>
+          <div class="h-axis" id="rowRearR">
+            <span class="lbl">Rear</span>
+            <input type="range" id="slRearR" min="0" max="200" value="100" />
+            <span class="num" id="valRearR">0</span>
+          </div>
+        </div>
+
+        <div class="v-axis" id="colFrR">
+          <span class="lbl">F/R</span>
+          <input type="range" id="slFrR" min="0" max="200" value="200" />
+          <span class="num" id="valFrR">100</span>
+        </div>
+
+        <div class="v-axis z-axis" id="colHeightR">
+          <span class="lbl">Z</span>
+          <input type="range" id="slHeightR" min="0" max="100" value="0" />
+          <span class="num" id="valHeightR">0</span>
+        </div>
+      </div>
+
+      <div class="mode-row"><span class="mlbl">Height</span><div class="seg" id="hmSegR"></div></div>
+      <div class="mode-row"><span class="mlbl">Zones</span><div class="seg" id="zmSegR"></div></div>
+
+      <div class="lock-bar" id="lockBarR">
+        <span>⚠ R Size&gt;0 扩散锁定</span>
+        <button class="on-amber" onclick="unlockSize('right')">Size归零</button>
+      </div>
+
+      <div class="knob-grid" id="knobsR"></div>
+    </div>
+  </div>
+
+  <!-- Compact Raw Inspector & Telemetry -->
+  <div class="bottom-box">
+    <div class="bottom-hdr">
+      <span id="rawHdr">Mode-5 原始参数（0）</span>
+      <div style="display:flex;gap:5px">
+        <button onclick="toggleRaw()" id="rawBtn">展开原始参数</button>
+        <button onclick="document.getElementById('log').textContent=''">清屏</button>
+      </div>
+    </div>
+    <div class="raw-grid" id="rawGrid" style="display:none"></div>
+    <div id="log"></div>
+  </div>
+</div>
+
+<script>
+let tracks = [];
+let curTrackIdx = 0;
+let curTrackGuid = '';
+let panMeta = { track_name: '-', channel_format: '', output_routing: '', has_panner_2d: false };
+let params = [];
+let byLower = {};
+let followFocus = true;
+let ws = null;
+let activeTouch = null;
+let quietSyncTimer = null;
+
+function log(dir, txt) {
+  const el = document.getElementById('log');
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  el.textContent += `[${t} ${dir}] ${txt}\n`;
+  if (el.textContent.length > 12000) el.textContent = el.textContent.slice(-6000);
+  el.scrollTop = el.scrollHeight;
+}
+
+function sendWs(addr, args) {
+  if (!ws || ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ addr, args }));
+}
+
+function exact(...names) {
+  for (const n of names) {
+    const p = byLower[n.toLowerCase()];
+    if (p) return p;
+  }
+  return null;
+}
+
+function isStereoSurround() {
+  return !!(exact('Left Front') && exact('Right Front') && exact('Left Front/Rear') && exact('Right Front/Rear'));
+}
+function isStereoSimple() {
+  return !isStereoSurround() && !!(exact('Left Pan') && exact('Right Pan'));
+}
+function hasRightSide() {
+  return isStereoSurround() || isStereoSimple();
+}
+
+function sideParam(side, base) {
+  if (isStereoSurround()) {
+    const pfx = (side === 'right') ? 'Right ' : 'Left ';
+    return exact(pfx + base);
+  }
+  if (isStereoSimple()) {
+    if (base === 'Front') return exact(side === 'right' ? 'Right Pan' : 'Left Pan');
+    return null;
+  }
+  if (side === 'right') return null;
+  if (base === 'Front') return exact('Front', 'Front Pan', 'Pan');
+  if (base === 'Front/Rear') return exact('Front/Rear', 'Front/Rear Pan', 'F/R');
+  if (base === 'Rear') return exact('Rear', 'Rear Pan');
+  if (base === 'Front/Rear Divergence') return exact('Front/Rear Divergence', 'F/R Divergence');
+  if (base === 'Side %') return exact('Side %', 'Side');
+  return exact(base);
+}
+
+function norm(p, fb = 0.5) {
+  if (!p) return fb;
+  const m = p.max_val > 0 ? p.max_val : 100;
+  return Math.max(0, Math.min(1, Number(p.raw_int || 0) / m));
+}
+
+function sizeLocked(side) {
+  const p = sideParam(side, 'Size');
+  if (!p) return false;
+  if (p.raw_int > 0) return true;
+  const d = (p.display || '').trim();
+  return d !== '' && d !== '0' && d !== '0%' && d !== '0.0';
+}
+
+function sidePoint(side) {
+  const pX = sideParam(side, 'Front');
+  const pY = sideParam(side, 'Front/Rear');
+  const pZ = sideParam(side, 'Height');
+  const pSz = sideParam(side, 'Size');
+  const pDf = sideParam(side, 'Front Divergence');
+  const pDfr = sideParam(side, 'Front/Rear Divergence');
+  return {
+    x: Math.round(norm(pX, side === 'right' ? 1 : (hasRightSide() ? 0 : 0.5)) * 100),
+    y: Math.round(norm(pY, 1.0) * 100),
+    z: norm(pZ, 0),
+    size: norm(pSz, 0),
+    div: Math.max(norm(pDf, 0), norm(pDfr, 0)),
+    pX, pY, pZ, pSz
+  };
+}
+
+// Quietly reconcile coupled parameters (e.g. Right side when Link=ON) after gesture end / button click
+function scheduleQuietSync(delayMs = 180) {
+  if (!hasRightSide()) return;
+  if (quietSyncTimer) clearTimeout(quietSyncTimer);
+  quietSyncTimer = setTimeout(async () => {
+    quietSyncTimer = null;
+    if (activeTouch) return;
+    try {
+      const r = await fetch(`/api/track/${curTrackIdx}/pan`);
+      const j = await r.json();
+      for (const np of (j.params || [])) {
+        const cur = byLower[np.name.toLowerCase()];
+        if (cur) {
+          cur.raw_int = np.raw_int;
+          if (np.max_val > 0) cur.max_val = np.max_val;
+          if (np.display) cur.display = np.display;
+        }
+      }
+      syncAllUi();
+    } catch (_) {}
+  }, delayMs);
+}
+
+// ---------------- WebSocket ----------------
+function connectWs() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => {
+    const el = document.getElementById('wsState');
+    el.textContent = 'WS_OPEN'; el.className = 'pill ready';
+    log('SYS', 'WebSocket 已连接');
+    sendWs('/sync', [1]);
+  };
+  ws.onclose = () => {
+    const el = document.getElementById('wsState');
+    el.textContent = 'WS_CLOSED'; el.className = 'pill warn';
+    setTimeout(connectWs, 1500);
+  };
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch (_) { return; }
+    const addr = m.addr || '';
+    const args = m.args || [];
+    if (addr === '/bridge/state') {
+      const st = args[0] || '-';
+      const el = document.getElementById('wsState');
+      el.textContent = st;
+      el.className = st === 'READY' ? 'pill ready' : 'pill warn';
+    } else if (addr === '/panner/tracks_updated') {
+      log('SYNC', `轨道列表更新（${args[0] || '?'} 轨），自动刷新`);
+      loadTracks(true, true);
+    } else if (addr === '/panner/param' && args.length >= 5) {
+      if (Number(args[0]) !== curTrackIdx) return;
+      const pname = String(args[1]);
+      const rawInt = Number(args[2]);
+      const maxVal = Number(args[3]);
+      const disp = String(args[4]);
+      const p = byLower[pname.toLowerCase()];
+      if (p) {
+        const isDraggedAxis =
+          (activeTouch === p.name) ||
+          (activeTouch === 'xy:left' && (p === sideParam('left', 'Front') || p === sideParam('left', 'Front/Rear'))) ||
+          (activeTouch === 'xy:right' && (p === sideParam('right', 'Front') || p === sideParam('right', 'Front/Rear')));
+        if (!isDraggedAxis) p.raw_int = rawInt;
+        if (maxVal > 0) p.max_val = maxVal;
+        if (disp) p.display = disp;
+        else if (p.choices && rawInt < p.choices.length) p.display = p.choices[rawInt];
+        syncAllUi();
+      }
+    } else if (addr === '/panner/focus' && args.length >= 1) {
+      const fIdx = Number(args[0]);
+      if (followFocus && fIdx !== curTrackIdx && fIdx >= 0 && fIdx < tracks.length) {
+        log('FOCUS', `跟随焦点 -> #${fIdx + 1} ${args[1] || ''}`);
+        selectTrack(fIdx);
+      }
+    } else if (addr === '/panner/error') {
+      log('WARN', `${args[0]}: ${args[1] || ''}`);
+    }
+  };
+}
+
+// ---------------- Data Loading ----------------
+async function loadTracks(preserve = true, skipReloadIfSame = false) {
+  const r = await fetch('/api/tracks');
+  const j = await r.json();
+  tracks = j.tracks || [];
+  const sel = document.getElementById('trackSelect');
+  sel.innerHTML = '';
+
+  let nextIdx = -1;
+  tracks.forEach((t) => {
+    const opt = document.createElement('option');
+    opt.value = t.index;
+    const fmt = t.channel_format || '';
+    const out = t.output_routing ? ` → ${t.output_routing}` : '';
+    opt.textContent = `#${t.index + 1} ${t.name}${fmt ? ` [${fmt}${out}]` : ''}`;
+    sel.appendChild(opt);
+    if (preserve && curTrackGuid && t.guid === curTrackGuid) nextIdx = t.index;
+  });
+  if (!tracks.length) return;
+  if (nextIdx < 0) {
+    if (preserve && curTrackIdx >= 0 && curTrackIdx < tracks.length) nextIdx = curTrackIdx;
+    else {
+      const sur = tracks.find((t) => t.has_panner_2d && ((t.output_routing || '').includes('Object') || (t.output_routing || '').includes('7.1') || t.channel_format === '5.1'));
+      nextIdx = sur ? sur.index : 0;
+    }
+  }
+  const same = (tracks[nextIdx].guid === curTrackGuid);
+  curTrackIdx = nextIdx;
+  curTrackGuid = tracks[nextIdx].guid || '';
+  sel.value = String(curTrackIdx);
+  if (!(skipReloadIfSame && same && params.length > 0)) {
+    await loadPanParams(curTrackIdx);
+  }
+}
+
+async function selectTrack(idx) {
+  if (idx < 0 || idx >= tracks.length) return;
+  curTrackIdx = idx;
+  curTrackGuid = tracks[idx].guid || '';
+  const sel = document.getElementById('trackSelect');
+  if (sel.value !== String(idx)) sel.value = String(idx);
+  await loadPanParams(idx);
+}
+
+async function loadPanParams(idx) {
+  try {
+    const r = await fetch(`/api/track/${idx}/pan`);
+    const j = await r.json();
+    panMeta = j;
+    params = j.params || [];
+    byLower = {};
+    for (const p of params) byLower[p.name.toLowerCase()] = p;
+
+    const stereo = hasRightSide();
+    document.getElementById('paneRight').className = stereo ? 'pt-pane pane-right' : 'pt-pane pane-right disabled';
+    document.getElementById('hdrLeft').textContent = stereo ? 'LEFT (左声道)' : 'MONO (单声道)';
+    document.getElementById('hdrRight').textContent = stereo ? 'RIGHT (右声道)' : 'RIGHT (单声道置灰)';
+
+    const fmt = (j.channel_format || (stereo ? 'Stereo' : 'Mono'));
+    const out = j.output_routing ? ` → ${j.output_routing}` : '';
+    document.getElementById('fmtBadge').textContent = `${fmt}${out}`;
+    document.getElementById('rawHdr').textContent = `Mode-5 原始参数（${params.length}）`;
+
+    buildPaneControls('left');
+    buildPaneControls('right');
+    buildRawInspector();
+    syncAllUi();
+    requestAnimationFrame(drawAllCanvases);
+    log('LOAD', `#${idx + 1} ${j.track_name || ''} | ${fmt}${out} | ${params.length} params`);
+  } catch (e) {
+    log('ERR', `读取声像参数失败: ${e}`);
+  }
+}
+
+function refreshAll() { loadTracks(true, false); }
+function toggleFollowFocus() {
+  followFocus = !followFocus;
+  const b = document.getElementById('followBtn');
+  b.textContent = followFocus ? '跟随焦点: ON' : '跟随焦点: OFF';
+  b.className = followFocus ? 'on' : '';
+}
+function toggleRaw() {
+  const g = document.getElementById('rawGrid');
+  const b = document.getElementById('rawBtn');
+  const show = g.style.display === 'none';
+  g.style.display = show ? 'grid' : 'none';
+  b.textContent = show ? '收起原始参数' : '展开原始参数';
+}
+
+// ---------------- Controls ----------------
+function wireTouchSlider(slider, getParamFn, defaultValFn) {
+  if (slider.dataset.wired) return;
+  slider.dataset.wired = '1';
+  slider.addEventListener('pointerdown', () => {
+    const p = getParamFn();
+    if (!p) return;
+    activeTouch = p.name;
+    sendWs('/panner/param/touch', [curTrackIdx, p.name, 1]);
+  });
+  const endT = () => {
+    const p = getParamFn();
+    if (p && activeTouch === p.name) {
+      sendWs('/panner/param/touch', [curTrackIdx, p.name, 0]);
+      activeTouch = null;
+      scheduleQuietSync(180);
+    }
+  };
+  slider.addEventListener('pointerup', endT);
+  slider.addEventListener('pointercancel', endT);
+  slider.addEventListener('input', () => {
+    const p = getParamFn();
+    if (!p) return;
+    const v = parseInt(slider.value, 10);
+    p.raw_int = v;
+    if (p.max_val === 200) p.display = String(v - 100);
+    else if (p.choices && v < p.choices.length) p.display = p.choices[v];
+    else if (p.max_val === 100) p.display = String(v);
+    sendWs('/panner/param/set', [curTrackIdx, p.name, v]);
+    syncAllUi();
+  });
+  slider.addEventListener('dblclick', () => {
+    const p = getParamFn();
+    if (!p) return;
+    const dv = defaultValFn(p);
+    p.raw_int = dv;
+    sendWs('/panner/param/oneshot', [curTrackIdx, p.name, dv]);
+    syncAllUi();
+    scheduleQuietSync(200);
+  });
+}
+
+['left', 'right'].forEach((side) => {
+  const S = side === 'left' ? 'L' : 'R';
+  wireTouchSlider(document.getElementById(`slFront${S}`), () => sideParam(side, 'Front'), (p) => (p.max_val === 200 ? 100 : 0));
+  wireTouchSlider(document.getElementById(`slRear${S}`), () => sideParam(side, 'Rear'), (p) => (p.max_val === 200 ? 100 : 0));
+  wireTouchSlider(document.getElementById(`slFr${S}`), () => sideParam(side, 'Front/Rear'), (p) => p.max_val || 200);
+  wireTouchSlider(document.getElementById(`slHeight${S}`), () => sideParam(side, 'Height'), () => 0);
+});
+
+function buildSeg(container, p, fallback, onClass) {
+  container.innerHTML = '';
+  const list = (p && p.choices && p.choices.length) ? p.choices : fallback;
+  list.forEach((lbl, idx) => {
+    const b = document.createElement('button');
+    b.textContent = lbl;
+    b.disabled = !p;
+    if (p) {
+      b.dataset.segParam = p.name.toLowerCase();
+      b.dataset.segIdx = String(idx);
+      b.dataset.segCls = onClass;
+      if (p.raw_int === idx) b.className = onClass;
+      b.addEventListener('click', () => {
+        p.raw_int = idx;
+        p.display = lbl;
+        sendWs('/panner/param/oneshot', [curTrackIdx, p.name, idx]);
+        log('TX', `${p.name} -> ${lbl}`);
+        syncAllUi();
+        scheduleQuietSync(200);
+      });
+    }
+    container.appendChild(b);
+  });
+}
+
+function buildPaneControls(side) {
+  const S = side === 'left' ? 'L' : 'R';
+  const onCls = side === 'left' ? 'on' : 'on-amber';
+
+  const cfgAxis = (slId, boxId, p) => {
+    const sl = document.getElementById(slId);
+    const box = document.getElementById(boxId);
+    sl.disabled = !p;
+    box.style.opacity = p ? '1' : '0.32';
+    if (p) sl.max = String(p.max_val > 0 ? p.max_val : 200);
+  };
+  cfgAxis(`slFront${S}`, `rowFront${S}`, sideParam(side, 'Front'));
+  cfgAxis(`slRear${S}`, `rowRear${S}`, sideParam(side, 'Rear'));
+  cfgAxis(`slFr${S}`, `colFr${S}`, sideParam(side, 'Front/Rear'));
+  cfgAxis(`slHeight${S}`, `colHeight${S}`, sideParam(side, 'Height'));
+
+  buildSeg(document.getElementById(`hmSeg${S}`), sideParam(side, 'Height Mode'), ['FreeForm', 'Wedge', 'Sphere', 'Ceiling'], 'on-purple');
+  buildSeg(document.getElementById(`zmSeg${S}`), sideParam(side, 'Zone Mask'), ['All', 'F/S', 'F/R', 'FC/R', 'Front', 'Rear'], onCls);
+
+  const defs = [
+    { base: 'Size', label: 'Size', def: 0 },
+    { base: 'Center %', label: 'Center %', def: 100 },
+    { base: 'Side %', label: 'Side %', def: 100 },
+    { base: 'LFE', label: 'LFE', def: 0, extra: '-∞' },
+    { base: 'Front Divergence', label: 'Front Div', def: 100, isDiv: true },
+    { base: 'Front/Rear Divergence', label: 'F/R Div', def: 100, isDiv: true },
+    { base: 'Rear Divergence', label: 'Rear Div', def: 100, isDiv: true },
+  ];
+
+  const box = document.getElementById(`knobs${S}`);
+  box.innerHTML = '';
+  defs.forEach((d) => {
+    const p = sideParam(side, d.base);
+    const maxV = p ? (p.max_val > 0 ? p.max_val : 100) : 100;
+    const item = document.createElement('div');
+    item.className = p ? 'k-item' : 'k-item na';
+    if (d.isDiv) item.dataset.divSide = side;
+
+    item.innerHTML = `
+      <div class="k-top">
+        <span class="klbl">${d.label}</span>
+        <span class="kval" ${p ? `data-val="${p.name.toLowerCase()}"` : ''}>${p ? (p.display || p.raw_int) : '-'}</span>
+      </div>
+      <div class="k-ctrl">
+        <input type="range" min="0" max="${maxV}" step="1" value="${p ? p.raw_int : 0}"
+               ${p ? `data-sl="${p.name.toLowerCase()}"` : 'disabled'} />
+        ${d.extra && p ? `<button data-zero="1">${d.extra}</button>` : ''}
+      </div>
+    `;
+    if (p) {
+      wireTouchSlider(item.querySelector('input[type="range"]'), () => p, () => d.def);
+      const zb = item.querySelector('button[data-zero]');
+      if (zb) {
+        zb.addEventListener('click', () => {
+          p.raw_int = 0;
+          sendWs('/panner/param/oneshot', [curTrackIdx, p.name, 0]);
+          syncAllUi();
+          scheduleQuietSync(200);
+        });
+      }
+    }
+    box.appendChild(item);
+  });
+}
+
+function buildRawInspector() {
+  const g = document.getElementById('rawGrid');
+  g.innerHTML = '';
+  params.forEach((p) => {
+    const maxV = p.max_val > 0 ? p.max_val : 100;
+    const item = document.createElement('div');
+    item.className = 'k-item';
+    item.innerHTML = `
+      <div class="k-top">
+        <span class="klbl">#${p.index} ${p.name}</span>
+        <span class="kval" data-val="${p.name.toLowerCase()}">${p.display || p.raw_int}</span>
+      </div>
+      <div class="k-ctrl">
+        <input type="range" min="0" max="${maxV}" step="1" value="${p.raw_int}" data-sl="${p.name.toLowerCase()}" />
+      </div>
+    `;
+    wireTouchSlider(item.querySelector('input'), () => p, () => (maxV === 200 ? 100 : 0));
+    g.appendChild(item);
+  });
+}
+
+function toggleNamedSwitch(name) {
+  const p = exact(name);
+  if (!p) return;
+  const next = p.raw_int ? 0 : 1;
+  p.raw_int = next;
+  sendWs('/panner/param/oneshot', [curTrackIdx, p.name, next]);
+  log('TX', `${p.name} -> ${next ? 'ON' : 'OFF'}`);
+  syncAllUi();
+  scheduleQuietSync(200);
+}
+
+function unlockSize(side) {
+  const p = sideParam(side, 'Size');
+  if (!p) return;
+  p.raw_int = 0; p.display = '0';
+  sendWs('/panner/param/oneshot', [curTrackIdx, p.name, 0]);
+  syncAllUi();
+  scheduleQuietSync(200);
+}
+
+// ---------------- UI Sync ----------------
+function syncAllUi() {
+  for (const p of params) {
+    const k = p.name.toLowerCase();
+    const disp = p.display || String(p.raw_int);
+    document.querySelectorAll(`[data-val="${CSS.escape(k)}"]`).forEach((el) => { el.textContent = disp; });
+    document.querySelectorAll(`input[data-sl="${CSS.escape(k)}"]`).forEach((el) => {
+      if (document.activeElement !== el) el.value = String(p.raw_int);
+    });
+    document.querySelectorAll(`button[data-seg-param="${CSS.escape(k)}"]`).forEach((b) => {
+      b.className = (Number(b.dataset.segIdx) === p.raw_int) ? (b.dataset.segCls || 'on') : '';
+    });
+  }
+
+  ['left', 'right'].forEach((side) => {
+    const S = side === 'left' ? 'L' : 'R';
+    const updAxis = (slId, valId, base) => {
+      const p = sideParam(side, base);
+      const sl = document.getElementById(slId);
+      const vl = document.getElementById(valId);
+      if (p) {
+        if (document.activeElement !== sl) sl.value = String(p.raw_int);
+        vl.textContent = p.display || String(p.raw_int);
+      } else {
+        vl.textContent = '-';
+      }
+    };
+    updAxis(`slFront${S}`, `valFront${S}`, 'Front');
+    updAxis(`slRear${S}`, `valRear${S}`, 'Rear');
+    updAxis(`slFr${S}`, `valFr${S}`, 'Front/Rear');
+    updAxis(`slHeight${S}`, `valHeight${S}`, 'Height');
+
+    const lck = sizeLocked(side);
+    document.getElementById(`lockBar${S}`).className = lck ? 'lock-bar show' : 'lock-bar';
+    document.querySelectorAll(`[data-div-side="${side}"]`).forEach((el) => {
+      const sl = el.querySelector('input');
+      if (sl && !el.classList.contains('na')) {
+        sl.disabled = lck;
+        el.className = lck ? 'k-item locked' : 'k-item';
+      }
+    });
+
+    const pf = sideParam(side, 'Front');
+    const pfr = sideParam(side, 'Front/Rear');
+    const pz = sideParam(side, 'Height');
+    document.getElementById(`hud${S}`).textContent =
+      `F:${pf ? (pf.display || pf.raw_int) : '-'} · F/R:${pfr ? (pfr.display || pfr.raw_int) : '-'} · Z:${pz ? (pz.display || pz.raw_int) : '-'}`;
+  });
+
+  const spineDisabled = !hasRightSide();
+  document.getElementById('spineBtns').className = spineDisabled ? 'spine-btns disabled' : 'spine-btns';
+  const updSw = (btnId, stId, name) => {
+    const p = exact(name);
+    const b = document.getElementById(btnId);
+    const st = document.getElementById(stId);
+    if (!p) { b.disabled = true; b.className = ''; st.textContent = '-'; return; }
+    b.disabled = false;
+    b.className = p.raw_int ? 'on' : '';
+    st.textContent = p.raw_int ? 'ON' : 'OFF';
+  };
+  updSw('btnLink', 'stLink', 'Link');
+  updSw('btnInvPan', 'stInvPan', 'Inverse Pan');
+  updSw('btnInvFR', 'stInvFR', 'Front/Rear Inverse');
+  updSw('btnInvRear', 'stInvRear', 'Rear Inverse');
+
+  drawAllCanvases();
+}
+
+// ---------------- Safe High-Contrast Canvas Drawing ----------------
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function prepCanvas(canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const cssW = rect.width > 10 ? rect.width : 200;
+  const cssH = rect.height > 10 ? rect.height : 200;
+  const dpr = window.devicePixelRatio || 1;
+  const bw = Math.round(cssW * dpr);
+  const bh = Math.round(cssH * dpr);
+  if (canvas.width !== bw || canvas.height !== bh) {
+    canvas.width = bw;
+    canvas.height = bh;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: cssW, h: cssH };
+}
+
+function drawSingleXY(canvasId, side, color) {
+  const canvas = document.getElementById(canvasId);
+  const { ctx, w, h } = prepCanvas(canvas);
+  const pad = 22;
+  const gw = Math.max(40, w - pad * 2);
+  const gh = Math.max(40, h - pad * 2);
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#0d1117';
+  ctx.fillRect(0, 0, w, h);
+
+  // Room inner border & 4x4 grid
+  ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(pad, pad, gw, gh);
+  ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+  for (let i = 1; i < 4; i++) {
+    const gx = pad + (gw * i) / 4;
+    const gy = pad + (gh * i) / 4;
+    ctx.beginPath(); ctx.moveTo(gx, pad); ctx.lineTo(gx, pad + gh); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(pad, gy); ctx.lineTo(pad + gw, gy); ctx.stroke();
+  }
+
+  // Speaker icons around outside edge (never obscuring inner room corners!)
+  const hasZ = !!sideParam(side, 'Height');
+  const hasSide = !!sideParam(side, 'Side %');
+  const hasFR = !!sideParam(side, 'Front/Rear');
+  const spks = [
+    { l: 'L', sx: pad, sy: 10 },
+    { l: 'R', sx: pad + gw, sy: 10 },
+  ];
+  if (hasFR) {
+    spks.push({ l: 'C', sx: pad + gw / 2, sy: 10 });
+    spks.push({ l: hasSide ? 'Lsr' : 'Ls', sx: pad, sy: h - 10 });
+    spks.push({ l: hasSide ? 'Rsr' : 'Rs', sx: pad + gw, sy: h - 10 });
+  }
+  if (hasSide) {
+    spks.push({ l: 'Lss', sx: 11, sy: pad + gh / 2 });
+    spks.push({ l: 'Rss', sx: w - 11, sy: pad + gh / 2 });
+  }
+  if (hasZ) {
+    spks.push({ l: 'Ltf', sx: pad + gw * 0.25, sy: pad + gh * 0.45, top: true });
+    spks.push({ l: 'Rtf', sx: pad + gw * 0.75, sy: pad + gh * 0.45, top: true });
+  }
+
+  ctx.font = 'bold 8.5px -apple-system, monospace';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const sp of spks) {
+    ctx.fillStyle = sp.top ? 'rgba(167,139,250,0.20)' : 'rgba(30,41,59,0.92)';
+    ctx.strokeStyle = sp.top ? '#a78bfa' : '#475569';
+    ctx.lineWidth = 1;
+    drawRoundedRect(ctx, sp.sx - 10, sp.sy - 6.5, 20, 13, 3);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = sp.top ? '#ddd6fe' : '#cbd5e1';
+    ctx.fillText(sp.l, sp.sx, sp.sy + 0.5);
+  }
+
+  // Puck position (top=Front y=100, bottom=Rear y=0)
+  const pt = sidePoint(side);
+  const px = pad + (pt.x / 100) * gw;
+  const py = pad + (1 - pt.y / 100) * gh;
+
+  // Pro Tools crosshair lines from puck to all 4 walls
+  ctx.strokeStyle = color + '66';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(pad, py); ctx.lineTo(pad + gw, py);
+  ctx.moveTo(px, pad); ctx.lineTo(px, pad + gh);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Size / Divergence glow
+  const auraR = Math.max(12, 11 + (pt.size > 0 ? pt.size * gw * 0.36 : pt.div * gw * 0.10));
+  const aura = ctx.createRadialGradient(px, py, 2, px, py, auraR);
+  aura.addColorStop(0, color + '55');
+  aura.addColorStop(1, color + '00');
+  ctx.fillStyle = aura;
+  ctx.beginPath(); ctx.arc(px, py, auraR, 0, Math.PI * 2); ctx.fill();
+
+  if (pt.size > 0.01) {
+    ctx.strokeStyle = color + '99';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.arc(px, py, auraR * 0.85, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // Crisp glowing Puck drawn LAST on top!
+  ctx.save();
+  ctx.fillStyle = pt.z > 0.05 ? '#a78bfa' : color;
+  ctx.shadowColor = pt.z > 0.05 ? '#a78bfa' : color;
+  ctx.shadowBlur = 10;
+  ctx.beginPath(); ctx.arc(px, py, 8.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(px, py, 8.5, 0, Math.PI * 2); ctx.stroke();
+
+  ctx.font = 'bold 9px -apple-system, monospace';
+  ctx.fillStyle = '#090d12';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(side === 'right' ? 'R' : (hasRightSide() ? 'L' : 'M'), px, py + 0.5);
+}
+
+function draw3DCube() {
+  const canvas = document.getElementById('cubeCanvas');
+  const { ctx, w, h } = prepCanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+
+  const cx = w * 0.5, cy = h * 0.68, sx = w * 0.30, sy = h * 0.14, sz = h * 0.44;
+  const proj = (nx, ny, nz) => ({
+    x: cx + (nx - ny * 0.50) * sx,
+    y: cy + (-ny * 0.72 + nx * 0.18) * sy - nz * sz
+  });
+  const poly = (pts, stroke, fill) => {
+    ctx.beginPath();
+    pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke();
+  };
+  const fl = [proj(-1, 1, 0), proj(1, 1, 0), proj(1, -1, 0), proj(-1, -1, 0)];
+  const cl = [proj(-1, 1, 1), proj(1, 1, 1), proj(1, -1, 1), proj(-1, -1, 1)];
+  poly(fl, 'rgba(56,189,248,0.35)', 'rgba(56,189,248,0.06)');
+  poly(cl, 'rgba(167,139,250,0.30)', 'rgba(167,139,250,0.04)');
+  ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+  for (let i = 0; i < 4; i++) {
+    ctx.beginPath(); ctx.moveTo(fl[i].x, fl[i].y); ctx.lineTo(cl[i].x, cl[i].y); ctx.stroke();
+  }
+
+  const drawBall = (pt, color) => {
+    const nx = (pt.x / 50) - 1, ny = (pt.y / 50) - 1, nz = pt.z;
+    const bp = proj(nx, ny, 0), op = proj(nx, ny, nz);
+    ctx.strokeStyle = color + 'aa';
+    ctx.setLineDash([2, 2]);
+    ctx.beginPath(); ctx.moveTo(bp.x, bp.y); ctx.lineTo(op.x, op.y); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = color + '66';
+    ctx.beginPath(); ctx.ellipse(bp.x, bp.y, 4.5, 2, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = nz > 0.05 ? '#a78bfa' : color;
+    ctx.beginPath(); ctx.arc(op.x, op.y, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.2; ctx.stroke();
+  };
+  drawBall(sidePoint('left'), '#38bdf8');
+  if (hasRightSide()) drawBall(sidePoint('right'), '#f59e0b');
+}
+
+function drawAllCanvases() {
+  drawSingleXY('xyCanvasL', 'left', '#38bdf8');
+  drawSingleXY('xyCanvasR', 'right', '#f59e0b');
+  draw3DCube();
+}
+
+// Observe container resize so canvases never render stale/zero dimensions
+if (typeof ResizeObserver !== 'undefined') {
+  const ro = new ResizeObserver(() => requestAnimationFrame(drawAllCanvases));
+  ['xyCanvasL', 'xyCanvasR', 'cubeCanvas'].forEach((id) => ro.observe(document.getElementById(id)));
+}
+
+// ---------------- Pointer Dragging on L & R XY Canvases ----------------
+function wireXYCanvas(canvasId, side) {
+  const canvas = document.getElementById(canvasId);
+  let dragging = false;
+  let lastTs = 0;
+
+  function toXY(ev) {
+    const rect = canvas.getBoundingClientRect();
+    const pad = 22, gw = Math.max(40, rect.width - pad * 2), gh = Math.max(40, rect.height - pad * 2);
+    const x = Math.round(Math.max(0, Math.min(1, (ev.clientX - rect.left - pad) / gw)) * 100);
+    const y = Math.round((1 - Math.max(0, Math.min(1, (ev.clientY - rect.top - pad) / gh))) * 100);
+    return { x, y };
+  }
+
+  function sendXY(x, y, force = false) {
+    const now = performance.now();
+    const ch = isStereoSurround() ? side : 'mono';
+    const pX = sideParam(side, 'Front');
+    const pY = sideParam(side, 'Front/Rear');
+    if (pX) {
+      pX.raw_int = Math.round((x / 100) * (pX.max_val || 200));
+      if ((pX.max_val || 200) === 200) pX.display = String(pX.raw_int - 100);
+    }
+    if (pY) {
+      pY.raw_int = Math.round((y / 100) * (pY.max_val || 200));
+      if ((pY.max_val || 200) === 200) pY.display = String(pY.raw_int - 100);
+    }
+
+    if (force || now - lastTs >= 14) {
+      if (isStereoSimple() && pX) {
+        sendWs('/panner/param/set', [curTrackIdx, pX.name, pX.raw_int]);
+      } else {
+        sendWs('/panner/xy', [curTrackIdx, x, y, ch]);
+      }
+      lastTs = now;
+    }
+    syncAllUi();
+  }
+
+  canvas.addEventListener('pointerdown', (ev) => {
+    if (side === 'right' && !hasRightSide()) return;
+    canvas.setPointerCapture(ev.pointerId);
+    dragging = true;
+    activeTouch = `xy:${side}`;
+    const ch = isStereoSurround() ? side : 'mono';
+    if (isStereoSimple()) {
+      const pX = sideParam(side, 'Front');
+      if (pX) sendWs('/panner/param/touch', [curTrackIdx, pX.name, 1]);
+    } else {
+      sendWs('/panner/xy/touch', [curTrackIdx, 1, ch]);
+    }
+    const { x, y } = toXY(ev);
+    sendXY(x, y, true);
+  });
+
+  canvas.addEventListener('pointermove', (ev) => {
+    if (!dragging) return;
+    const { x, y } = toXY(ev);
+    sendXY(x, y, false);
+  });
+
+  const stopDrag = (ev) => {
+    if (!dragging) return;
+    dragging = false;
+    activeTouch = null;
+    const ch = isStereoSurround() ? side : 'mono';
+    if (isStereoSimple()) {
+      const pX = sideParam(side, 'Front');
+      if (pX) sendWs('/panner/param/touch', [curTrackIdx, pX.name, 0]);
+    } else {
+      sendWs('/panner/xy/touch', [curTrackIdx, 0, ch]);
+    }
+    try { canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
+    scheduleQuietSync(180);
+  };
+  canvas.addEventListener('pointerup', stopDrag);
+  canvas.addEventListener('pointercancel', stopDrag);
+  canvas.addEventListener('dblclick', async () => {
+    if (side === 'right' && !hasRightSide()) return;
+    const ch = isStereoSurround() ? side : 'mono';
+    const defX = isStereoSurround() ? (side === 'left' ? 0 : 100) : 50;
+    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=${defX}&y=100&ch=${ch}`);
+    scheduleQuietSync(180);
+  });
+}
+
+wireXYCanvas('xyCanvasL', 'left');
+wireXYCanvas('xyCanvasR', 'right');
+
+async function quickPreset(kind) {
+  const st = isStereoSurround();
+  if (kind === 'front_center') {
+    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=100&ch=${st ? 'left' : 'mono'}`);
+    if (st) await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=100&ch=right`);
+  } else if (kind === 'room_center') {
+    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=50&ch=${st ? 'left' : 'mono'}`);
+    if (st) await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=50&ch=right`);
+  } else if (kind === 'wide_front') {
+    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=${st ? 0 : 50}&y=100&ch=${st ? 'left' : 'mono'}`);
+    if (st) await fetch(`/api/track/${curTrackIdx}/pan/xy?x=100&y=100&ch=right`);
+  } else if (kind === 'rear_center') {
+    await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=0&ch=${st ? 'left' : 'mono'}`);
+    if (st) await fetch(`/api/track/${curTrackIdx}/pan/xy?x=50&y=0&ch=right`);
+  } else if (kind === 'ceiling' || kind === 'floor') {
+    const z = (kind === 'ceiling') ? 100 : 0;
+    const pL = sideParam('left', 'Height');
+    if (pL) { pL.raw_int = z; sendWs('/panner/param/oneshot', [curTrackIdx, pL.name, z]); }
+    const pR = sideParam('right', 'Height');
+    if (pR) { pR.raw_int = z; sendWs('/panner/param/oneshot', [curTrackIdx, pR.name, z]); }
+    syncAllUi();
+  }
+  scheduleQuietSync(200);
+}
+
+window.addEventListener('resize', () => requestAnimationFrame(drawAllCanvases));
+setInterval(async () => {
+  try {
+    const r = await fetch('/api/diagnostics');
+    const j = await r.json();
+    document.getElementById('diagBadge').textContent =
+      `LAN ${j.lan_ip} | ep=${j.conn_epoch} | ${j.dry_run ? 'DRY-RUN' : 'LIVE PT'}`;
+  } catch (_) {}
+}, 2000);
+
+connectWs();
+loadTracks(false);
+</script>
+</body>
+</html>

@@ -242,7 +242,49 @@ void WebWsAdapter::handle_client(int fd) {
             if (opcode == 0x8) break;  // Close
             if (opcode == 0x1) {       // Text
                 if (auto om = json_to_osc(payload); om.has_value()) {
-                    if (auto act = osc_to_bridge_action(*om, dev_id); act.has_value()) {
+                    // Low-latency Surround / Atmos Panner direct WebSocket controls
+                    if (om->address.rfind("/panner/", 0) == 0 && !om->args.empty()) {
+                        auto as_int = [](const OscArg& a) -> int32_t {
+                            if (std::holds_alternative<int32_t>(a)) return std::get<int32_t>(a);
+                            if (std::holds_alternative<float>(a)) return static_cast<int32_t>(std::get<float>(a));
+                            if (std::holds_alternative<std::string>(a)) {
+                                try { return static_cast<int32_t>(std::stoi(std::get<std::string>(a))); } catch (...) {}
+                            }
+                            return 0;
+                        };
+                        auto as_str = [](const OscArg& a) -> std::string {
+                            if (std::holds_alternative<std::string>(a)) return std::get<std::string>(a);
+                            if (std::holds_alternative<int32_t>(a)) return std::to_string(std::get<int32_t>(a));
+                            return "";
+                        };
+                        int32_t tidx = as_int(om->args[0]);
+                        auto trks = engine_.tracks();
+                        if (tidx >= 0 && static_cast<size_t>(tidx) < trks.size()) {
+                            const auto& tk = trks[static_cast<size_t>(tidx)].key;
+                            if (om->address == "/panner/xy/touch" && om->args.size() >= 2) {
+                                std::string ch = (om->args.size() >= 3) ? as_str(om->args[2]) : "auto";
+                                engine_.set_pan_2d_touch(tk, as_int(om->args[1]) != 0, ch);
+                            } else if (om->address == "/panner/xy" && om->args.size() >= 3) {
+                                std::string ch = (om->args.size() >= 4) ? as_str(om->args[3]) : "auto";
+                                engine_.set_pan_2d_xy(tk, as_int(om->args[1]), as_int(om->args[2]), false, ch);
+                            } else if (om->address == "/panner/param/touch" && om->args.size() >= 3) {
+                                engine_.set_pan_param_touch(tk, as_str(om->args[1]), as_int(om->args[2]) != 0);
+                            } else if (om->address == "/panner/param/set" && om->args.size() >= 3) {
+                                auto r = engine_.set_pan_param_value(
+                                    tk, as_str(om->args[1]), static_cast<uint32_t>(std::max(0, as_int(om->args[2]))), false, false);
+                                if (!r.ok && r.status == "blocked_by_size") {
+                                    send_ws_text(fd, osc_to_json({"/panner/error", {r.status, r.detail}}));
+                                }
+                            } else if (om->address == "/panner/param/oneshot" && om->args.size() >= 3) {
+                                bool allow_sz = (om->args.size() >= 4 && as_int(om->args[3]) != 0);
+                                auto r = engine_.set_pan_param_value(
+                                    tk, as_str(om->args[1]), static_cast<uint32_t>(std::max(0, as_int(om->args[2]))), true, allow_sz);
+                                if (!r.ok && r.status == "blocked_by_size") {
+                                    send_ws_text(fd, osc_to_json({"/panner/error", {r.status, r.detail}}));
+                                }
+                            }
+                        }
+                    } else if (auto act = osc_to_bridge_action(*om, dev_id); act.has_value()) {
                         bridge_.handle_device_action(*act);
                     }
                 }
@@ -352,6 +394,10 @@ void WebWsAdapter::handle_client(int fd) {
                << ",\"solo\":" << (t.solo ? "true" : "false")
                << ",\"selected\":" << (t.selected ? "true" : "false")
                << ",\"rec_arm\":" << (t.rec_arm ? "true" : "false")
+               << ",\"channel_format\":\"" << json_esc(t.channel_format) << "\""
+               << ",\"output_routing\":\"" << json_esc(t.output_routing) << "\""
+               << ",\"color_hex\":\"" << json_esc(t.color_hex) << "\""
+               << ",\"has_panner_2d\":" << (t.p23_map.count(56u) > 0 ? "true" : "false")
                << ",\"automation_mode\":\"" << json_esc(t.automation_mode) << "\"}";
         }
         js << "]}";
@@ -415,16 +461,51 @@ void WebWsAdapter::handle_client(int fd) {
                        << ",\"mode\":\"" << json_esc(m.value_or("")) << "\"}";
                 }
             } else if (sub == "pan") {
+                const auto& ts = trks[static_cast<size_t>(tidx)];
                 auto params = engine_.get_pan_params(tk);
-                js << "{\"count\":" << params.size() << ",\"params\":[";
+                js << "{\"track_index\":" << ts.index
+                   << ",\"track_name\":\"" << json_esc(ts.name) << "\""
+                   << ",\"channel_format\":\"" << json_esc(ts.channel_format) << "\""
+                   << ",\"output_routing\":\"" << json_esc(ts.output_routing) << "\""
+                   << ",\"color_hex\":\"" << json_esc(ts.color_hex) << "\""
+                   << ",\"has_panner_2d\":" << (ts.p23_map.count(56u) > 0 ? "true" : "false")
+                   << ",\"count\":" << params.size() << ",\"params\":[";
                 for (size_t i = 0; i < params.size(); ++i) {
                     if (i) js << ",";
                     js << "{\"index\":" << params[i].index
                        << ",\"name\":\"" << json_esc(params[i].name) << "\""
                        << ",\"display\":\"" << json_esc(params[i].display) << "\""
-                       << ",\"raw_int\":" << params[i].raw_int << "}";
+                       << ",\"raw_int\":" << params[i].raw_int
+                       << ",\"max_val\":" << params[i].max_val
+                       << ",\"tsil_id\":" << params[i].tsil_id
+                       << ",\"vt_guid\":\"" << json_esc(params[i].vt_guid) << "\""
+                       << ",\"choices\":[";
+                    for (size_t c = 0; c < params[i].choices.size(); ++c) {
+                        if (c) js << ",";
+                        js << "\"" << json_esc(params[i].choices[c]) << "\"";
+                    }
+                    js << "]}";
                 }
                 js << "]}";
+            } else if (sub == "pan/set") {
+                uint32_t raw_v = 0;
+                try { raw_v = static_cast<uint32_t>(std::max(0, std::stoi(qparams["val"]))); } catch (...) {}
+                bool allow_sz = (qparams.count("allow_size_zero") && qparams["allow_size_zero"] == "1");
+                auto r = engine_.set_pan_param_value(tk, qparams["name"], raw_v, true, allow_sz);
+                js << "{\"ok\":" << (r.ok ? "true" : "false")
+                   << ",\"status\":\"" << json_esc(r.status) << "\""
+                   << ",\"detail\":\"" << json_esc(r.detail) << "\""
+                   << ",\"parameter\":\"" << json_esc(r.plugin_name) << "\""
+                   << ",\"before\":\"" << json_esc(r.before_display) << "\""
+                   << ",\"after\":\"" << json_esc(r.after_display) << "\"}";
+            } else if (sub == "pan/xy") {
+                int x = 50, y = 100;
+                try { x = std::stoi(qparams["x"]); } catch (...) {}
+                try { y = std::stoi(qparams["y"]); } catch (...) {}
+                std::string ch = qparams.count("ch") ? qparams["ch"] : "auto";
+                bool ok = engine_.set_pan_2d_xy(tk, x, y, true, ch);
+                js << "{\"ok\":" << (ok ? "true" : "false") << ",\"x\":" << x << ",\"y\":" << y
+                   << ",\"ch\":\"" << json_esc(ch) << "\"}";
             } else if (sub == "plugins") {
                 auto plugs = engine_.list_track_plugins(tk);
                 js << "{\"count\":" << plugs.size() << ",\"plugins\":[";
@@ -560,6 +641,15 @@ void WebWsAdapter::handle_client(int fd) {
                 js << "{\"ok\":false,\"status\":\"unknown_track_endpoint\"}";
             }
             body = js.str();
+        }
+    } else if (path_part == "/panner" || path_part == "/panner.html") {
+        std::ifstream ifs(web_dir_ / "panner.html");
+        if (ifs) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            body = ss.str();
+        } else {
+            body = "<h1>panner.html not found</h1>";
         }
     } else {
         std::ifstream ifs(web_dir_ / "index.html");

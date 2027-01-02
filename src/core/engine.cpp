@@ -157,6 +157,15 @@ void EuDOFEngine::teardown_live_connection() {
         std::lock_guard<std::mutex> lk(tables_mu_);
         auto_table_guid_.clear();
         auto_table_.clear();
+        all_tables_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(pan_watch_mu_);
+        cached_pan_params_.clear();
+        watched_pan_by_tsil_.clear();
+        pan_subblock_slot_base_ = 0;
+        active_pan_blk_hid_ = 0;
+        active_pan_blk_gen_ = 0;
     }
 }
 
@@ -240,6 +249,8 @@ void EuDOFEngine::supervisor_loop() {
                             HostFeedbackEvent ev;
                             ev.kind = HostFeedbackEvent::Kind::DawFocusChanged;
                             ev.track = t.key;
+                            ev.track_index = t.index;
+                            ev.display_text = t.name;
                             ev.event_mono_ms = now_ms;
                             emit_feedback(ev);
                             break;
@@ -637,17 +648,22 @@ bool EuDOFEngine::refresh_tracks_live() {
                 ts.roles[ch.role] = h;
                 if (ts.p23_map.count(ch.func_p23) == 0) ts.p23_map[ch.func_p23] = h;
 
-                // Read live track name via ephemeral RAII 0x002F + 0x0088 unbind!
-                if (ch.node_type == 15 && ch.func_p23 == wire::P23_TRACK_NAME) {
+                // Read live track name (1), output routing (3), visual track number (4), and channel format (5)
+                if (ch.node_type == 15 && (ch.func_p23 == wire::P23_TRACK_NAME || ch.func_p23 == 3u || ch.func_p23 == 4u || ch.func_p23 == 5u)) {
                     auto sl = allocator_.allocate(2, SlotPoolKind::EphemeralTemp);
                     if (sl.has_value()) {
                         ScopedTempSlot guard(allocator_, *sl, 2);
+                        topology_.register_known_aux_range(*sl, 2);
                         auto r2f = rpc_call(wire::build_bind_control_002f(
                                                 pt_node_id_, ch.handle_id, ch.handle_gen, our_node_id_,
                                                 ch.node_type, ch.func_p23, *sl),
                                             wire::IFACE_ENGINE, 0x002F);
                         if (r2f.has_value()) {
-                            ts.name = wire::decode_first_label_002f(r2f->payload);
+                            std::string lbl = wire::decode_first_label_002f(r2f->payload);
+                            if (ch.func_p23 == wire::P23_TRACK_NAME) ts.name = lbl;
+                            else if (ch.func_p23 == 3u) ts.output_routing = lbl;
+                            else if (ch.func_p23 == 4u) ts.track_number = lbl;
+                            else if (ch.func_p23 == 5u) ts.channel_format = lbl;
                             std::string uerr;
                             if (!wire_send_tcp(wire::build_unbind_control_0088(
                                                    pt_node_id_, ch.handle_id, ch.handle_gen, our_node_id_, *sl), uerr)) {
@@ -661,8 +677,26 @@ bool EuDOFEngine::refresh_tracks_live() {
             }
         }
         if (ts.name.empty()) ts.name = "Track " + std::to_string(ts.index + 1);
-        ts.track_number = std::to_string(ts.index + 1);
         tracks.push_back(std::move(ts));
+    }
+
+    // Sort tracks by Pro Tools visual Mix/Edit track number (p23=4) instead of raw 0x0002 creation order!
+    auto parse_tnum = [](const std::string& s) -> std::pair<bool, int> {
+        size_t i = 0;
+        while (i < s.size() && (s[i] < '0' || s[i] > '9')) ++i;
+        if (i >= s.size()) return {false, 0};
+        try { return {true, std::stoi(s.substr(i))}; } catch (...) { return {false, 0}; }
+    };
+    std::stable_sort(tracks.begin(), tracks.end(), [&](const TrackSnapshot& a, const TrackSnapshot& b) {
+        auto pa = parse_tnum(a.track_number);
+        auto pb = parse_tnum(b.track_number);
+        if (pa.first != pb.first) return pa.first;
+        if (pa.first && pa.second != pb.second) return pa.second < pb.second;
+        return a.index < b.index;
+    });
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        tracks[i].index = static_cast<uint32_t>(i);
+        if (tracks[i].track_number.empty()) tracks[i].track_number = std::to_string(i + 1);
     }
 
     auto diff = topology_.apply_track_enumeration(tracks);
@@ -808,12 +842,92 @@ void EuDOFEngine::init_dry_run_tracks() {
         t.name = kNames[i];
         t.track_number = std::to_string(i + 1);
         t.track_type = (i == 15) ? "Master" : ((i >= 8 && i <= 14) ? "Aux" : "Audio");
-        t.channel_format = (i == 11 || i == 12) ? "5.1" : "Stereo";
+        t.channel_format = (i == 12) ? "7.1.2" : ((i == 11) ? "5.1" : ((i <= 3) ? "Mono" : "Stereo"));
+        t.output_routing = (i == 12) ? "Atmos 7.1.2" : ((i == 11) ? "Surround 5.1" : ((i == 13) ? "+Object 11-12" : "Main L-R"));
         t.color_hex = kColors[i];
         t.fader_norm = 0.75f;
         t.fader_text = format_fader_db(t.fader_norm);
         t.roles[wire::PT_ROLE_FADER] = {2000 + i, 1, 7, wire::P23_VOLUME_FADER};
         t.p23_map[wire::P23_VOLUME_FADER] = {2000 + i, 1, 7, wire::P23_VOLUME_FADER};
+        if (i == 11 || i == 12 || i == 13) {
+            t.p23_map[56u] = {3000 + i, 1, 7, 56u};
+        }
+
+        // Populate realistic simulated mode-5 surround/Atmos panner parameters for dry-run testing
+        std::vector<PluginParamInfo> pps;
+        auto add_p = [&](uint32_t idx, const char* nm, uint32_t max_v, uint32_t cur, const char* disp,
+                         std::vector<std::string> chs = {}) {
+            PluginParamInfo p;
+            p.index = idx;
+            p.name = nm;
+            p.handle_id = 40000u + i * 100u + idx;
+            p.handle_gen = 1;
+            p.tsil_id = p.handle_id;
+            p.max_val = max_v;
+            p.raw_int = cur;
+            p.display = disp;
+            p.choices = std::move(chs);
+            p.has_value = true;
+            pps.push_back(std::move(p));
+        };
+        if (i == 13) {
+            // Stereo Atmos Object (exact Pro Tools 2026.4 dual-channel parameter schema!)
+            add_p(0, "Left Zone Mask", 5, 0, "All", {"All", "F/S", "F/R", "FC/R", "Front", "Rear"});
+            add_p(1, "Left Height Mode", 3, 0, "FreeForm", {"FreeForm", "Wedge", "Sphere", "Ceiling"});
+            add_p(2, "Left Size", 100, 0, "0");
+            add_p(3, "Left Center %", 100, 100, "100");
+            add_p(4, "Left LFE", 1023, 0, "--");
+            add_p(5, "Left Height", 100, 0, "0");
+            add_p(6, "Left Front/Rear", 200, 200, "100");
+            add_p(7, "Left Front", 200, 0, "-100");
+            add_p(8, "Right Zone Mask", 5, 0, "All", {"All", "F/S", "F/R", "FC/R", "Front", "Rear"});
+            add_p(9, "Right Height Mode", 3, 0, "FreeForm", {"FreeForm", "Wedge", "Sphere", "Ceiling"});
+            add_p(10, "Right Size", 100, 0, "0");
+            add_p(11, "Right Center %", 100, 100, "100");
+            add_p(12, "Right LFE", 1023, 0, "--");
+            add_p(13, "Right Height", 100, 0, "0");
+            add_p(14, "Right Front/Rear", 200, 200, "100");
+            add_p(15, "Right Front", 200, 200, "100");
+            add_p(17, "Left Front/Rear Divergence", 100, 100, "100");
+            add_p(18, "Left Rear Divergence", 100, 100, "100");
+            add_p(19, "Left Front Divergence", 100, 100, "100");
+            add_p(21, "Right Front/Rear Divergence", 100, 100, "100");
+            add_p(22, "Right Rear Divergence", 100, 100, "100");
+            add_p(23, "Right Front Divergence", 100, 100, "100");
+            add_p(28, "Inverse Pan", 1, 1, "On", {"Off", "On"});
+            add_p(29, "Rear Inverse", 1, 1, "On", {"Off", "On"});
+            add_p(30, "Front/Rear Inverse", 1, 0, "Off", {"Off", "On"});
+            add_p(31, "Link", 1, 1, "On", {"Off", "On"});
+            add_p(32, "Left Side %", 100, 100, "100");
+            add_p(33, "Left Rear", 200, 0, "-100");
+            add_p(34, "Right Side %", 100, 100, "100");
+            add_p(35, "Right Rear", 200, 200, "100");
+        } else if (i == 11 || i == 12) {
+            add_p(0, "Zone Mask", 5, 0, "All", {"All", "F/S", "F/R", "FC/R", "Front", "Rear"});
+            add_p(1, "Height Mode", 3, 0, "FreeForm", {"FreeForm", "Wedge", "Sphere", "Ceiling"});
+            add_p(2, "Size", 100, 0, "0");
+            add_p(3, "Center %", 100, 100, "100");
+            add_p(4, "LFE", 1023, 0, "--");
+            if (i == 12) add_p(5, "Height", 100, 0, "0");
+            add_p(6, "Front/Rear", 200, 200, "100");
+            add_p(7, "Front", 200, 100, "0");
+            add_p(13, "Front/Rear Divergence", 100, 100, "100");
+            add_p(14, "Rear Divergence", 100, 100, "100");
+            add_p(15, "Front Divergence", 100, 100, "100");
+            if (i == 12) add_p(16, "Side %", 100, 100, "100");
+            add_p(17, "Rear", 200, 100, "0");
+        } else if (t.channel_format == "Stereo") {
+            add_p(0, "Left Pan", 200, 0, "-100");
+            add_p(1, "Right Pan", 200, 200, "100");
+            add_p(2, "Link", 1, 0, "Off", {"Off", "On"});
+            add_p(3, "Inverse Pan", 1, 0, "Off", {"Off", "On"});
+        } else {
+            add_p(0, "Pan", 200, 100, "0");
+        }
+        {
+            std::lock_guard<std::mutex> plk(pan_watch_mu_);
+            dry_pan_params_[t.key] = std::move(pps);
+        }
         tracks.push_back(std::move(t));
     }
     topology_.apply_track_enumeration(tracks, std::make_pair(1u, 1u));
@@ -837,31 +951,33 @@ void EuDOFEngine::handle_inbound_callback_frame(
         }
     }
 
-    // 2. Value Table 0x0007 (caches Pro Tools' live 1024-entry Volume dB table AND 12-entry Automation Mode table!)
+    // 2. Value Table 0x0007 (caches ALL Pro Tools value tables + dedicated Volume 1024 & Automation 12 caches!)
     if (frame.iface == wire::IFACE_ENGINE && frame.meth == 0x0007) {
         auto vt = wire::parse_value_table_0007(frame.payload);
-        if (!vt.guid.empty() && vt.entries.size() == 1024) {
-            const auto& last_lbl = vt.entries.back().long_label;
-            if (last_lbl == "12.0 dB" || last_lbl == "+12.0 dB") {
-                std::lock_guard<std::mutex> lk(tables_mu_);
-                vol_table_guid_ = vt.guid;
-                vol_table_ = std::move(vt.entries);
-            }
-        } else if (!vt.guid.empty() && vt.entries.size() >= 6 && vt.entries.size() <= 24) {
-            auto has_lbl = [&](const char* want) {
-                for (const auto& e : vt.entries) {
-                    std::string low = e.long_label;
-                    std::transform(low.begin(), low.end(), low.begin(),
-                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    if (low == want) return true;
+        if (!vt.guid.empty() && !vt.entries.empty()) {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            all_tables_[vt.guid] = vt.entries;
+            if (vt.entries.size() == 1024) {
+                const auto& last_lbl = vt.entries.back().long_label;
+                if (last_lbl == "12.0 dB" || last_lbl == "+12.0 dB") {
+                    vol_table_guid_ = vt.guid;
+                    vol_table_ = std::move(vt.entries);
                 }
-                return false;
-            };
-            if (has_lbl("off") && has_lbl("read") && has_lbl("touch") && has_lbl("latch")) {
-                std::lock_guard<std::mutex> lk(tables_mu_);
-                if (vt.entries.size() == 12 || auto_table_.empty()) {
-                    auto_table_guid_ = vt.guid;
-                    auto_table_ = std::move(vt.entries);
+            } else if (vt.entries.size() >= 6 && vt.entries.size() <= 24) {
+                auto has_lbl = [&](const char* want) {
+                    for (const auto& e : vt.entries) {
+                        std::string low = e.long_label;
+                        std::transform(low.begin(), low.end(), low.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (low == want) return true;
+                    }
+                    return false;
+                };
+                if (has_lbl("off") && has_lbl("read") && has_lbl("touch") && has_lbl("latch")) {
+                    if (vt.entries.size() == 12 || auto_table_.empty()) {
+                        auto_table_guid_ = vt.guid;
+                        auto_table_ = std::move(vt.entries);
+                    }
                 }
             }
         }
@@ -872,24 +988,88 @@ void EuDOFEngine::handle_inbound_callback_frame(
     if (frame.iface == wire::IFACE_ENGINE && frame.meth == 0x0000) {
         auto updates = wire::parse_tsil_0000(frame.payload);
         if (!updates.empty()) {
+            std::vector<HostFeedbackEvent> pan_events;
+            const int64_t now_ms = platform_->monotonic_ms();
             {
                 std::lock_guard<std::mutex> lk(tsil_mu_);
-                for (auto& u : updates) {
-                    tsil_cache_[u.param_id] = std::move(u);
+                for (const auto& u : updates) {
+                    tsil_cache_[u.param_id] = u;
                 }
             }
             tsil_cv_.notify_all();
+
+            // Stream watched panner parameter changes live to WebSocket / SurfaceBridge!
+            {
+                std::lock_guard<std::mutex> plk(pan_watch_mu_);
+                for (const auto& u : updates) {
+                    auto wit = watched_pan_by_tsil_.find(u.param_id);
+                    if (wit == watched_pan_by_tsil_.end()) continue;
+                    const auto& w = wit->second;
+                    std::string disp = u.display;
+                    uint32_t max_v = w.max_val;
+                    uint32_t raw_v = u.raw_int;
+                    if (u.kind == wire::TsilUpdate::Kind::Float && max_v > 0) {
+                        raw_v = static_cast<uint32_t>(std::lround(std::clamp(u.fval, 0.0f, 1.0f) * static_cast<float>(max_v)));
+                    }
+                    if (disp.empty() && !w.vt_guid.empty()) {
+                        std::lock_guard<std::mutex> tlk(tables_mu_);
+                        auto tit = all_tables_.find(w.vt_guid);
+                        if (tit != all_tables_.end() && !tit->second.empty()) {
+                            max_v = static_cast<uint32_t>(tit->second.size() - 1);
+                            if (raw_v < tit->second.size()) {
+                                disp = tit->second[raw_v].long_label;
+                                if (disp.empty()) disp = tit->second[raw_v].med_label;
+                            }
+                        }
+                    }
+                    // Keep cached_pan_params_ fresh
+                    auto cit = cached_pan_params_.find(w.track);
+                    if (cit != cached_pan_params_.end()) {
+                        for (auto& cp : cit->second) {
+                            if (cp.tsil_id == u.param_id || cp.handle_id == w.handle_id) {
+                                cp.raw_int = raw_v;
+                                if (!disp.empty()) cp.display = disp;
+                                cp.has_value = true;
+                                break;
+                            }
+                        }
+                    }
+                    uint32_t live_trk_idx = w.track_index;
+                    if (auto ts = topology_.find_track_by_key(w.track); ts.has_value()) {
+                        live_trk_idx = ts->index;
+                    }
+                    HostFeedbackEvent ev;
+                    ev.kind = HostFeedbackEvent::Kind::PanParamChanged;
+                    ev.track = w.track;
+                    ev.track_index = live_trk_idx;
+                    ev.switch_name = w.name;
+                    ev.raw_int = raw_v;
+                    ev.max_val = max_v;
+                    ev.display_text = disp;
+                    ev.event_mono_ms = now_ms;
+                    pan_events.push_back(std::move(ev));
+                }
+            }
+            for (const auto& ev : pan_events) emit_feedback(ev);
         }
         return;
     }
 
-    // 3. Topology change notification (0x0015): mark dirty, cancel stale queued writes, schedule async refresh!
+    // 3. Topology change notification (0x0015 / 0x0004): mark dirty, cancel stale queued writes, schedule async refresh!
     if (frame.iface == wire::IFACE_NODE && frame.meth == 0x0015) {
         topology_.mark_topology_dirty();
         send_queue_.cancel_invalid_queued();
         last_0015_mono_ms_.store(platform_->monotonic_ms());
         refresh_requested_.store(true);
         metrics_.increment_counter("cb_0015_topology_polls");
+        return;
+    }
+    if (frame.iface == wire::IFACE_SESSION && frame.meth == 0x0004) {
+        int64_t now_ms = platform_->monotonic_ms();
+        if (host_state() == HostState::Ready && (now_ms - last_0015_mono_ms_.load()) > 1200) {
+            last_0015_mono_ms_.store(now_ms);
+            refresh_requested_.store(true);
+        }
         return;
     }
 
@@ -1755,12 +1935,9 @@ AutoModeResult EuDOFEngine::set_automation_mode(const TrackKey& track, const std
 std::vector<PluginParamInfo> EuDOFEngine::get_pan_params(const TrackKey& track) {
     std::vector<PluginParamInfo> out;
     if (dry_run_) {
-        PluginParamInfo p;
-        p.index = 0;
-        p.name = "Pan";
-        p.display = "0";
-        p.has_value = true;
-        out.push_back(std::move(p));
+        std::lock_guard<std::mutex> plk(pan_watch_mu_);
+        auto it = dry_pan_params_.find(track);
+        if (it != dry_pan_params_.end()) return it->second;
         return out;
     }
 
@@ -1769,38 +1946,631 @@ std::vector<PluginParamInfo> EuDOFEngine::get_pan_params(const TrackKey& track) 
     auto rh_pan = resolve_subblock_live(fn_router->handle_id, fn_router->handle_gen, 5u, 6, 80);
     if (!rh_pan.has_value()) return out;
 
-    uint32_t cnt = std::max<uint32_t>(8u, get_subblock_param_count_live(rh_pan->first, rh_pan->second));
-    std::vector<wire::SubblockSlot0041> slots;
-    if (!bind_subblock_params_live(rh_pan->first, rh_pan->second, std::min<uint32_t>(cnt, 64u), slots, nullptr, true)) {
-        return out;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    uint32_t cnt = std::max<uint32_t>(16u, get_subblock_param_count_live(rh_pan->first, rh_pan->second));
+    uint32_t nslots = std::min<uint32_t>(cnt, 64u);
 
-    std::lock_guard<std::mutex> lk(tsil_mu_);
-    for (const auto& s : slots) {
-        if (s.name.empty()) continue;
-        PluginParamInfo info;
-        info.index = s.index;
-        info.name = s.name;
-        info.short_names = s.short_names;
-        info.handle_id = s.handle_id;
-        info.handle_gen = s.handle_gen;
-        info.tsil_id = s.tsil_id;
-        auto it = (s.tsil_id != 0) ? tsil_cache_.find(s.tsil_id) : tsil_cache_.end();
-        if (it == tsil_cache_.end()) it = tsil_cache_.find(s.handle_id);
-        if (it != tsil_cache_.end()) {
-            info.has_value = true;
-            info.display = it->second.display;
-            info.short_display = it->second.short_display;
-            info.fval = it->second.fval;
-            info.raw_int = it->second.raw_int;
-        } else if (!s.initial_display.empty()) {
-            info.has_value = true;
-            info.display = s.initial_display;
+    // Use ONE dedicated persistent slot_base for the active panner subblock per epoch, and cleanly
+    // deactivate the previous panner subblock (Attr 0x0C = 0 -> 1) so Pro Tools reliably streams
+    // live TSIL updates for BOTH Left and Right channels of the selected track!
+    uint32_t prev_hid = 0, prev_gen = 0, slot_base = 0;
+    {
+        std::lock_guard<std::mutex> plk(pan_watch_mu_);
+        if (pan_subblock_slot_base_ == 0) {
+            auto b = allocator_.allocate(72u, SlotPoolKind::PersistentStrip);
+            if (b.has_value()) {
+                pan_subblock_slot_base_ = *b;
+                topology_.register_known_aux_range(*b, 72u);
+            }
         }
-        out.push_back(std::move(info));
+        slot_base = pan_subblock_slot_base_;
+        prev_hid = active_pan_blk_hid_;
+        prev_gen = active_pan_blk_gen_;
+    }
+    if (slot_base == 0) return out;
+
+    // Clear any stale TSIL cache entries for this track's previous panner parameters so that
+    // any parameter Pro Tools does not re-flood after 0x0041+0x0046 gets authoritative 0x002F readback!
+    {
+        std::vector<uint32_t> stale_ids;
+        {
+            std::lock_guard<std::mutex> plk(pan_watch_mu_);
+            auto cit = cached_pan_params_.find(track);
+            if (cit != cached_pan_params_.end()) {
+                for (const auto& cp : cit->second) {
+                    if (cp.tsil_id != 0) stale_ids.push_back(cp.tsil_id);
+                    if (cp.handle_id != 0) stale_ids.push_back(cp.handle_id);
+                }
+            }
+        }
+        if (!stale_ids.empty()) {
+            std::lock_guard<std::mutex> lk(tsil_mu_);
+            for (uint32_t id : stale_ids) tsil_cache_.erase(id);
+        }
+    }
+
+    if (prev_hid != 0) {
+        std::string derr;
+        wire_send_tcp(wire::build_surface_attr_0046(
+                          pt_node_id_, prev_hid, prev_gen, our_node_id_, slot_base, 0x0Cu, 0u), derr);
+    }
+
+    auto r41 = rpc_call(wire::build_bind_subblock_0041(
+                            pt_node_id_, rh_pan->first, rh_pan->second, our_node_id_, nslots, slot_base),
+                        wire::IFACE_ENGINE, 0x0041);
+    if (!r41.has_value()) return out;
+    {
+        std::string aerr;
+        wire_send_tcp(wire::build_activate_subblock_0046(
+                          pt_node_id_, rh_pan->first, rh_pan->second, our_node_id_, slot_base, wire_seq_.fetch_add(1)), aerr);
+    }
+    {
+        std::lock_guard<std::mutex> plk(pan_watch_mu_);
+        active_pan_blk_hid_ = rh_pan->first;
+        active_pan_blk_gen_ = rh_pan->second;
+    }
+
+    auto slots = wire::parse_0041_slots(r41->payload, pt_node_id_);
+    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+
+    uint32_t trk_idx = 0;
+    if (auto ts = topology_.find_track_by_key(track); ts.has_value()) trk_idx = ts->index;
+
+    // Collect indices that did not receive a TSIL update so we can authoritatively cold-read them via 0x002F!
+    std::vector<size_t> missing_tsil_indices;
+    {
+        std::lock_guard<std::mutex> lk(tsil_mu_);
+        std::lock_guard<std::mutex> tlk(tables_mu_);
+        for (const auto& s : slots) {
+            if (s.name.empty()) continue;
+            PluginParamInfo info;
+            info.index = s.index;
+            info.name = s.name;
+            info.short_names = s.short_names;
+            info.handle_id = s.handle_id;
+            info.handle_gen = s.handle_gen;
+            info.tsil_id = s.tsil_id;
+            info.vt_guid = s.vt_guid;
+
+            // Resolve exact table max_val & enum choices from Pro Tools' 0x0007 value tables!
+            const std::vector<wire::ValueTableEntry>* tbl_ptr = nullptr;
+            if (!s.vt_guid.empty()) {
+                auto tit = all_tables_.find(s.vt_guid);
+                if (tit != all_tables_.end() && !tit->second.empty()) {
+                    tbl_ptr = &tit->second;
+                    info.max_val = static_cast<uint32_t>(tit->second.size() - 1);
+                    if (tit->second.size() <= 16) {
+                        for (const auto& e : tit->second) {
+                            std::string lbl = trim_copy(e.long_label);
+                            if (lbl.empty()) lbl = trim_copy(e.med_label);
+                            info.choices.push_back(std::move(lbl));
+                        }
+                    }
+                }
+            }
+            if (info.max_val == 0) {
+                std::string low = to_lower_copy(info.name);
+                if (low.find("lfe") != std::string::npos) info.max_val = 1023;
+                else if (low == "pan" || low == "front" || low == "rear" || low.find("front") != std::string::npos ||
+                         low.find("rear") != std::string::npos || low.find("pan") != std::string::npos) info.max_val = 200;
+                else info.max_val = 100;
+            }
+
+            auto it = (s.tsil_id != 0) ? tsil_cache_.find(s.tsil_id) : tsil_cache_.end();
+            if (it == tsil_cache_.end()) it = tsil_cache_.find(s.handle_id);
+            if (it != tsil_cache_.end()) {
+                info.has_value = true;
+                info.display = it->second.display;
+                info.short_display = it->second.short_display;
+                info.fval = it->second.fval;
+                info.raw_int = (it->second.kind == wire::TsilUpdate::Kind::Float && info.max_val > 0)
+                                   ? static_cast<uint32_t>(std::lround(std::clamp(it->second.fval, 0.0f, 1.0f) * static_cast<float>(info.max_val)))
+                                   : it->second.raw_int;
+            } else {
+                missing_tsil_indices.push_back(out.size());
+            }
+            // Look up human-readable display string from 0x0007 table if TSIL sent index-only!
+            if (info.has_value && info.display.empty() && tbl_ptr && info.raw_int < tbl_ptr->size()) {
+                info.display = trim_copy((*tbl_ptr)[info.raw_int].long_label);
+                if (info.display.empty()) info.display = trim_copy((*tbl_ptr)[info.raw_int].med_label);
+            }
+            out.push_back(std::move(info));
+        }
+    }
+
+    // Authoritative 0x002F cold-readback for any panner parameter whose initial TSIL didn't flood!
+    // Ensures BOTH Left & Right channels on Stereo Surround / Atmos tracks ALWAYS show 100% true Pro Tools values!
+    for (size_t idx : missing_tsil_indices) {
+        auto& p = out[idx];
+        if (p.vt_guid.empty() || p.handle_id == 0) continue;
+        auto sl = allocator_.allocate(2, SlotPoolKind::EphemeralTemp);
+        if (!sl.has_value()) break;
+        ScopedTempSlot guard(allocator_, *sl, 2);
+        topology_.register_known_aux_range(*sl, 2);
+        auto r2f = rpc_call(wire::build_bind_control_002f(
+                                pt_node_id_, p.handle_id, p.handle_gen, our_node_id_, 7u, 0u, *sl),
+                            wire::IFACE_ENGINE, 0x002F, 1500);
+        std::string uerr;
+        if (!wire_send_tcp(wire::build_unbind_control_0088(
+                               pt_node_id_, p.handle_id, p.handle_gen, our_node_id_, *sl), uerr)) {
+            guard.mark_unsafe();
+        }
+        if (r2f.has_value()) {
+            uint16_t max_i = static_cast<uint16_t>(std::min<uint32_t>(p.max_val > 0 ? p.max_val : 1023u, 65535u));
+            if (auto rb = wire::decode_enum_002f_reply(r2f->payload, p.vt_guid, max_i); rb.has_value()) {
+                p.raw_int = *rb;
+                p.has_value = true;
+                std::lock_guard<std::mutex> tlk(tables_mu_);
+                auto tit = all_tables_.find(p.vt_guid);
+                if (tit != all_tables_.end() && p.raw_int < tit->second.size()) {
+                    p.display = trim_copy(tit->second[p.raw_int].long_label);
+                    if (p.display.empty()) p.display = trim_copy(tit->second[p.raw_int].med_label);
+                }
+            }
+        }
+    }
+
+    // Disambiguate duplicate "LFE" names on Stereo Surround tracks (Pro Tools exposes "LFE" twice: Left & Right!)
+    bool has_left_front = false, has_right_front = false;
+    int lfe_count = 0;
+    for (const auto& p : out) {
+        std::string l = to_lower_copy(p.name);
+        if (l == "left front") has_left_front = true;
+        else if (l == "right front") has_right_front = true;
+        else if (l == "lfe") ++lfe_count;
+    }
+    if (has_left_front && has_right_front && lfe_count >= 2) {
+        int seen = 0;
+        for (auto& p : out) {
+            if (to_lower_copy(p.name) == "lfe") {
+                p.name = (seen++ == 0) ? "Left LFE" : "Right LFE";
+            }
+        }
+    }
+
+    // Register watched panner parameters so live Pro Tools TSIL pushes stream straight to Web Panner!
+    {
+        std::lock_guard<std::mutex> plk(pan_watch_mu_);
+        cached_pan_params_[track] = out;
+        for (const auto& p : out) {
+            uint32_t key = (p.tsil_id != 0) ? p.tsil_id : p.handle_id;
+            if (key != 0) {
+                watched_pan_by_tsil_[key] = {track, trk_idx, p.name, p.handle_id, p.handle_gen,
+                                             p.tsil_id, p.vt_guid, p.max_val};
+            }
+        }
     }
     return out;
+}
+
+bool EuDOFEngine::set_pan_2d_touch(const TrackKey& track, bool touch_on, const std::string& channel) {
+    if (dry_run_) return true;
+    std::vector<PluginParamInfo> params;
+    {
+        std::lock_guard<std::mutex> plk(pan_watch_mu_);
+        auto it = cached_pan_params_.find(track);
+        if (it != cached_pan_params_.end()) params = it->second;
+    }
+    if (params.empty()) params = get_pan_params(track);
+
+    auto find_exact = [&](const std::string& target_low) -> const PluginParamInfo* {
+        for (const auto& p : params) {
+            if (to_lower_copy(p.name) == target_low) return &p;
+        }
+        return nullptr;
+    };
+
+    auto tok = topology_.issue_token(track);
+    if (!topology_.validate_token(tok).valid) return false;
+
+    auto send_t = [&](uint32_t hid, uint32_t gen) {
+        QueuedWriteItem it;
+        it.kind = touch_on ? QueueItemKind::TouchBegin : QueueItemKind::TouchEnd;
+        it.idempotency = WriteIdempotency::NonIdempotent;
+        it.token = tok;
+        it.token.target_hid = hid;
+        it.token.target_gen = gen;
+        it.enqueued_mono_ms = platform_->monotonic_ms();
+        it.wire_frame = wire::build_control_value_0046(
+            pt_node_id_, hid, gen, our_node_id_,
+            touch_on ? 1u : 0u, 1u, 1u, wire_seq_.fetch_add(1));
+        send_queue_.enqueue(std::move(it));
+    };
+
+    // Stereo Surround / Atmos Object: touch Left or Right Front + Front/Rear directly!
+    const auto* lf = find_exact("left front");
+    const auto* lfr = find_exact("left front/rear");
+    const auto* rf = find_exact("right front");
+    const auto* rfr = find_exact("right front/rear");
+    std::string ch = to_lower_copy(channel);
+    if (lf && lfr && rf && rfr) {
+        if (ch == "right") {
+            send_t(rf->handle_id, rf->handle_gen);
+            send_t(rfr->handle_id, rfr->handle_gen);
+        } else {
+            send_t(lf->handle_id, lf->handle_gen);
+            send_t(lfr->handle_id, lfr->handle_gen);
+        }
+        return true;
+    }
+
+    // Mono Surround: touch Front + Front/Rear (exact mode-5 handles!)
+    const auto* f = find_exact("front");
+    const auto* fr = find_exact("front/rear");
+    if (f) send_t(f->handle_id, f->handle_gen);
+    if (fr) send_t(fr->handle_id, fr->handle_gen);
+    if (!f && !fr) {
+        auto axes = resolve_pan_axes_live(track);
+        if (axes.pan_primary) send_t(axes.pan_primary->handle_id, axes.pan_primary->handle_gen);
+        if (axes.front_rear) send_t(axes.front_rear->handle_id, axes.front_rear->handle_gen);
+    }
+    return true;
+}
+
+bool EuDOFEngine::set_pan_2d_xy(const TrackKey& track, int32_t x_0_100, int32_t y_0_100,
+                                bool auto_touch, const std::string& channel) {
+    // Canonical coordinate convention: x=0 Left..100 Right, y=100 Front (top)..0 Rear (bottom).
+    uint32_t cx = static_cast<uint32_t>(std::clamp(x_0_100, 0, 100));
+    uint32_t cy = static_cast<uint32_t>(std::clamp(y_0_100, 0, 100));
+    std::string ch = to_lower_copy(channel);
+
+    if (dry_run_) {
+        uint32_t trk_idx = 0;
+        {
+            std::lock_guard<std::mutex> slk(state_mu_);
+            for (const auto& t : dry_tracks_) {
+                if (t.key == track) { trk_idx = t.index; break; }
+            }
+        }
+        std::vector<HostFeedbackEvent> evs;
+        int64_t now_ms = platform_->monotonic_ms();
+        {
+            std::lock_guard<std::mutex> plk(pan_watch_mu_);
+            auto it = dry_pan_params_.find(track);
+            if (it != dry_pan_params_.end()) {
+                auto emit_upd = [&](PluginParamInfo& p, uint32_t v) {
+                    p.raw_int = v;
+                    int sv = static_cast<int>(v) - 100;
+                    p.display = std::to_string(sv);
+                    HostFeedbackEvent ev;
+                    ev.kind = HostFeedbackEvent::Kind::PanParamChanged;
+                    ev.track = track; ev.track_index = trk_idx; ev.switch_name = p.name;
+                    ev.raw_int = p.raw_int; ev.max_val = p.max_val; ev.display_text = p.display; ev.event_mono_ms = now_ms;
+                    evs.push_back(std::move(ev));
+                };
+                bool is_st = false;
+                for (const auto& p : it->second) {
+                    if (to_lower_copy(p.name) == "left front") { is_st = true; break; }
+                }
+                if (is_st) {
+                    std::string pfx = (ch == "right") ? "right " : "left ";
+                    std::string opp = (ch == "right") ? "left " : "right ";
+                    bool linked = false, inv_pan = false, inv_fr = false;
+                    for (const auto& p : it->second) {
+                        std::string l = to_lower_copy(p.name);
+                        if (l == "link") linked = (p.raw_int != 0);
+                        else if (l == "inverse pan") inv_pan = (p.raw_int != 0);
+                        else if (l == "front/rear inverse") inv_fr = (p.raw_int != 0);
+                    }
+                    uint32_t x_raw = cx * 2u;
+                    uint32_t y_raw = cy * 2u;
+                    for (auto& p : it->second) {
+                        std::string l = to_lower_copy(p.name);
+                        if (l == pfx + "front") emit_upd(p, x_raw);
+                        else if (l == pfx + "front/rear") emit_upd(p, y_raw);
+                        else if (linked && l == opp + "front") emit_upd(p, inv_pan ? (200u - x_raw) : x_raw);
+                        else if (linked && l == opp + "front/rear") emit_upd(p, inv_fr ? (200u - y_raw) : y_raw);
+                    }
+                } else {
+                    for (auto& p : it->second) {
+                        std::string l = to_lower_copy(p.name);
+                        if (l == "front" || l == "pan" || l == "rear") emit_upd(p, cx * 2u);
+                        else if (l == "front/rear") emit_upd(p, cy * 2u);
+                    }
+                }
+            }
+        }
+        for (const auto& ev : evs) emit_feedback(ev);
+        return true;
+    }
+
+    auto tok = topology_.issue_token(track);
+    if (!topology_.validate_token(tok).valid) return false;
+
+    std::vector<PluginParamInfo> params;
+    {
+        std::lock_guard<std::mutex> plk(pan_watch_mu_);
+        auto it = cached_pan_params_.find(track);
+        if (it != cached_pan_params_.end()) params = it->second;
+    }
+    if (params.empty()) params = get_pan_params(track);
+
+    auto find_exact = [&](const std::string& target_low) -> const PluginParamInfo* {
+        for (const auto& p : params) {
+            if (to_lower_copy(p.name) == target_low) return &p;
+        }
+        return nullptr;
+    };
+
+    if (auto_touch) set_pan_2d_touch(track, true, channel);
+
+    // 1. Stereo Surround / Stereo Atmos Object: write Left (or Right) Front & Front/Rear axes directly!
+    //    Pro Tools natively applies Link / Inverse Pan / Rear Inverse / Front-Rear Inverse and pushes TSIL back!
+    const auto* lf = find_exact("left front");
+    const auto* lfr = find_exact("left front/rear");
+    const auto* rf = find_exact("right front");
+    const auto* rfr = find_exact("right front/rear");
+    if (lf && lfr && rf && rfr) {
+        const auto* px = (ch == "right") ? rf : lf;
+        const auto* py = (ch == "right") ? rfr : lfr;
+        uint32_t x_raw = static_cast<uint32_t>(std::lround((static_cast<double>(cx) / 100.0) * (px->max_val ? px->max_val : 200u)));
+        uint32_t y_raw = static_cast<uint32_t>(std::lround((static_cast<double>(cy) / 100.0) * (py->max_val ? py->max_val : 200u)));
+        auto enqueue_axis = [&](const PluginParamInfo* p, uint32_t val, const std::string& ckey) {
+            QueuedWriteItem it;
+            it.coalesce_key = ckey;
+            it.kind = QueueItemKind::ContinuousValue;
+            it.idempotency = WriteIdempotency::IdempotentCoalescable;
+            it.token = tok;
+            it.token.target_hid = p->handle_id;
+            it.token.target_gen = p->handle_gen;
+            it.enqueued_mono_ms = platform_->monotonic_ms();
+            it.wire_frame = wire::build_control_value_0046(
+                pt_node_id_, p->handle_id, p->handle_gen, our_node_id_,
+                val, 0u, 1u, wire_seq_.fetch_add(1));
+            send_queue_.enqueue(std::move(it));
+        };
+        enqueue_axis(px, x_raw, "panx:" + track.guid + ":" + ch);
+        enqueue_axis(py, y_raw, "pany:" + track.guid + ":" + ch);
+        if (auto_touch) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(35));
+            set_pan_2d_touch(track, false, channel);
+        }
+        return true;
+    }
+
+    // 2. Mono Surround / Atmos Bed: write p23=56 with exact Pro Tools orientation (pt_cy=0 Front, pt_cy=100 Rear!)
+    auto p2d = resolve_track_control(track, 56u);
+    if (p2d.has_value()) {
+        uint32_t pt_cy = 100u - cy;  // Verified by map712.log: cy=0 -> Front (+100), cy=100 -> Rear (-100)!
+        uint32_t enc = pt_cy * 101u + cx;
+        QueuedWriteItem it;
+        it.coalesce_key = "pan2d:" + track.guid;
+        it.kind = QueueItemKind::ContinuousValue;
+        it.idempotency = WriteIdempotency::IdempotentCoalescable;
+        it.token = tok;
+        it.token.target_hid = p2d->handle_id;
+        it.token.target_gen = p2d->handle_gen;
+        it.enqueued_mono_ms = platform_->monotonic_ms();
+        it.wire_frame = wire::build_control_value_0046(
+            pt_node_id_, p2d->handle_id, p2d->handle_gen, our_node_id_,
+            enc, 0u, 1u, wire_seq_.fetch_add(1));
+        send_queue_.enqueue(std::move(it));
+    } else {
+        auto axes = resolve_pan_axes_live(track);
+        if (axes.pan_primary.has_value()) {
+            QueuedWriteItem it;
+            it.coalesce_key = "pan:" + track.guid;
+            it.kind = QueueItemKind::ContinuousValue;
+            it.idempotency = WriteIdempotency::IdempotentCoalescable;
+            it.token = tok;
+            it.token.target_hid = axes.pan_primary->handle_id;
+            it.token.target_gen = axes.pan_primary->handle_gen;
+            it.enqueued_mono_ms = platform_->monotonic_ms();
+            it.wire_frame = wire::build_control_value_0046(
+                pt_node_id_, axes.pan_primary->handle_id, axes.pan_primary->handle_gen, our_node_id_,
+                cx * 2u, 0u, 1u, wire_seq_.fetch_add(1));
+            send_queue_.enqueue(std::move(it));
+        } else {
+            if (auto_touch) set_pan_2d_touch(track, false, channel);
+            return false;
+        }
+    }
+    if (auto_touch) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+        set_pan_2d_touch(track, false, channel);
+    }
+    return true;
+}
+
+bool EuDOFEngine::set_pan_param_touch(const TrackKey& track, const std::string& param_name, bool touch_on) {
+    if (dry_run_) return true;
+    std::vector<PluginParamInfo> params;
+    {
+        std::lock_guard<std::mutex> plk(pan_watch_mu_);
+        auto it = cached_pan_params_.find(track);
+        if (it != cached_pan_params_.end()) params = it->second;
+    }
+    if (params.empty()) params = get_pan_params(track);
+
+    std::string q = to_lower_copy(trim_copy(param_name));
+    const PluginParamInfo* hit = nullptr;
+    for (const auto& p : params) {
+        if (to_lower_copy(p.name) == q) { hit = &p; break; }
+    }
+    if (!hit) {
+        for (const auto& p : params) {
+            if (!q.empty() && to_lower_copy(p.name).find(q) != std::string::npos) { hit = &p; break; }
+        }
+    }
+    if (!hit) return false;
+
+    auto tok = topology_.issue_token(track, hit->handle_id, hit->handle_gen);
+    if (!topology_.validate_token(tok).valid) return false;
+
+    QueuedWriteItem it;
+    it.kind = touch_on ? QueueItemKind::TouchBegin : QueueItemKind::TouchEnd;
+    it.idempotency = WriteIdempotency::NonIdempotent;
+    it.token = tok;
+    it.enqueued_mono_ms = platform_->monotonic_ms();
+    it.wire_frame = wire::build_control_value_0046(
+        pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_,
+        touch_on ? 1u : 0u, 1u, 1u, wire_seq_.fetch_add(1));
+    send_queue_.enqueue(std::move(it));
+    return true;
+}
+
+PluginActionResult EuDOFEngine::set_pan_param_value(const TrackKey& track, const std::string& param_name,
+                                                    uint32_t raw_val, bool auto_touch, bool allow_size_zero) {
+    PluginActionResult res;
+    std::string q = to_lower_copy(trim_copy(param_name));
+
+    if (dry_run_) {
+        uint32_t trk_idx = 0;
+        {
+            std::lock_guard<std::mutex> slk(state_mu_);
+            for (const auto& t : dry_tracks_) {
+                if (t.key == track) { trk_idx = t.index; break; }
+            }
+        }
+        std::optional<HostFeedbackEvent> ev_opt;
+        {
+            std::lock_guard<std::mutex> plk(pan_watch_mu_);
+            auto it = dry_pan_params_.find(track);
+            if (it == dry_pan_params_.end()) { res.status = "track_not_found"; return res; }
+            // Codex R2 Divergence guard when Size > 0 (respects Left/Right/Mono channel)
+            if (q.find("div") != std::string::npos && !allow_size_zero) {
+                std::string want_sz = "size";
+                if (q.rfind("left ", 0) == 0) want_sz = "left size";
+                else if (q.rfind("right ", 0) == 0) want_sz = "right size";
+                for (const auto& p : it->second) {
+                    if (to_lower_copy(p.name) == want_sz && p.raw_int > 0) {
+                        res.ok = false;
+                        res.status = "blocked_by_size";
+                        res.detail = "Divergence is locked while " + p.name + " > 0 (" + p.display + ")";
+                        return res;
+                    }
+                }
+            }
+            PluginParamInfo* hit_p = nullptr;
+            for (auto& p : it->second) {
+                if (to_lower_copy(p.name) == q) { hit_p = &p; break; }
+            }
+            if (!hit_p && !q.empty()) {
+                for (auto& p : it->second) {
+                    if (to_lower_copy(p.name).find(q) != std::string::npos) { hit_p = &p; break; }
+                }
+            }
+            if (hit_p) {
+                auto& p = *hit_p;
+                res.plugin_name = p.name;
+                res.before_display = p.display;
+                uint32_t clamped = std::min(raw_val, p.max_val > 0 ? p.max_val : 100u);
+                p.raw_int = clamped;
+                if (clamped < p.choices.size()) {
+                    p.display = p.choices[clamped];
+                } else if (to_lower_copy(p.name).find("lfe") != std::string::npos) {
+                    if (clamped == 0) p.display = "--";
+                    else {
+                        char b[24];
+                        float db = -60.0f + (static_cast<float>(clamped) / 1023.0f) * 60.0f;
+                        std::snprintf(b, sizeof(b), "%+.1f dB", db);
+                        p.display = b;
+                    }
+                } else if (p.max_val == 200) {
+                    p.display = std::to_string(static_cast<int>(clamped) - 100);
+                } else {
+                    p.display = std::to_string(clamped);
+                }
+                res.after_display = p.display;
+                res.ok = true;
+                res.status = "dry_run_confirmed";
+                HostFeedbackEvent ev;
+                ev.kind = HostFeedbackEvent::Kind::PanParamChanged;
+                ev.track = track; ev.track_index = trk_idx; ev.switch_name = p.name;
+                ev.raw_int = p.raw_int; ev.max_val = p.max_val; ev.display_text = p.display;
+                ev.event_mono_ms = platform_->monotonic_ms();
+                ev_opt = std::move(ev);
+            }
+        }
+        if (ev_opt.has_value()) emit_feedback(*ev_opt);
+        if (!res.ok && res.status.empty()) res.status = "parameter_not_found";
+        return res;
+    }
+
+    std::vector<PluginParamInfo> params;
+    {
+        std::lock_guard<std::mutex> plk(pan_watch_mu_);
+        auto it = cached_pan_params_.find(track);
+        if (it != cached_pan_params_.end()) params = it->second;
+    }
+    if (params.empty()) params = get_pan_params(track);
+
+    const PluginParamInfo* hit = nullptr;
+    for (const auto& p : params) {
+        if (to_lower_copy(p.name) == q) { hit = &p; break; }
+    }
+    if (!hit && !q.empty()) {
+        std::vector<const PluginParamInfo*> ms;
+        for (const auto& p : params) {
+            if (to_lower_copy(p.name).find(q) != std::string::npos) ms.push_back(&p);
+        }
+        if (ms.size() == 1) hit = ms.front();
+        else if (ms.size() > 1) { res.status = "ambiguous_parameter"; return res; }
+    }
+    if (!hit) { res.status = "parameter_not_found"; return res; }
+
+    // Codex R2 guard: Size > 0 disables all 3 Divergence axes in Pro Tools — check matching channel Size (Left/Right/Mono)!
+    std::string hit_low = to_lower_copy(hit->name);
+    if (hit_low.find("div") != std::string::npos && !allow_size_zero) {
+        std::string want_size = "size";
+        if (hit_low.rfind("left ", 0) == 0) want_size = "left size";
+        else if (hit_low.rfind("right ", 0) == 0) want_size = "right size";
+        for (const auto& p : params) {
+            if (to_lower_copy(p.name) == want_size) {
+                std::string sd = trim_copy(p.display);
+                if (p.raw_int > 0 || (!sd.empty() && sd != "0" && sd != "0%" && sd != "0.0%" && sd != "0.0")) {
+                    res.ok = false;
+                    res.status = "blocked_by_size";
+                    res.detail = "Divergence is disabled while " + p.name + " > 0; Size was NOT modified.";
+                    return res;
+                }
+            }
+        }
+    }
+
+    uint32_t clamped = (hit->max_val > 0) ? std::min(raw_val, hit->max_val) : raw_val;
+    auto tok = topology_.issue_token(track, hit->handle_id, hit->handle_gen);
+    if (!topology_.validate_token(tok).valid) { res.status = "stale_token"; return res; }
+
+    res.plugin_name = hit->name;
+    res.before_display = hit->display;
+
+    if (auto_touch) {
+        QueuedWriteItem ton;
+        ton.kind = QueueItemKind::TouchBegin;
+        ton.idempotency = WriteIdempotency::NonIdempotent;
+        ton.token = tok;
+        ton.enqueued_mono_ms = platform_->monotonic_ms();
+        ton.hold_after_ms = 15;
+        ton.wire_frame = wire::build_control_value_0046(
+            pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 1u, 1u, 1u, wire_seq_.fetch_add(1));
+        send_queue_.enqueue(std::move(ton));
+    }
+
+    QueuedWriteItem val_it;
+    val_it.coalesce_key = auto_touch ? "" : ("panparam:" + track.guid + ":" + hit->name);
+    val_it.kind = QueueItemKind::ContinuousValue;
+    val_it.idempotency = WriteIdempotency::IdempotentCoalescable;
+    val_it.token = tok;
+    val_it.enqueued_mono_ms = platform_->monotonic_ms();
+    val_it.hold_after_ms = auto_touch ? 25 : 0;
+    val_it.wire_frame = wire::build_control_value_0046(
+        pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, clamped, 0u, 1u, wire_seq_.fetch_add(1));
+    send_queue_.enqueue(std::move(val_it));
+
+    if (auto_touch) {
+        QueuedWriteItem toff;
+        toff.kind = QueueItemKind::TouchEnd;
+        toff.idempotency = WriteIdempotency::NonIdempotent;
+        toff.token = tok;
+        toff.enqueued_mono_ms = platform_->monotonic_ms();
+        toff.wire_frame = wire::build_control_value_0046(
+            pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 0u, 1u, 1u, wire_seq_.fetch_add(1));
+        send_queue_.enqueue(std::move(toff));
+    }
+
+    res.ok = true;
+    res.status = "request_sent";
+    return res;
 }
 
 std::vector<PluginSlotInfo> EuDOFEngine::list_track_plugins(const TrackKey& track) {
