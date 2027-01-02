@@ -1,0 +1,24 @@
+{
+  "api_version": 1,
+  "profile_id": "generic_mcu",
+  "mcu": {
+    "port_match": "open-ptcon MCU",
+    "sysex_device_id": 20,
+    "extender_sysex_device_id": 21,
+    "color_sysex_mode": "none",
+    "has_master_fader": true,
+    "meter_enable_sysex": true,
+    "vertical_meters": true,
+    "default_follow_mode": "independent",
+    "default_bank_group": "mcu"
+  },
+  "soft_keys": {
+    "f1": "Window/Mix",
+    "f2": "Window/Edit",
+    "f3": "Edit/Undo",
+    "f4": "Edit/Redo",
+    "f5": "File/Save",
+    "save": "File/Save",
+    "undo": "Edit/Undo"
+  }
+}

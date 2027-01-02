@@ -38,6 +38,19 @@ struct ProfileRoute {
     std::string command;           // optional fixed Pro Tools command path for GlobalCommand
 };
 
+struct McuProfileConfig {
+    std::string port_match;
+    uint8_t sysex_device_id{0x14};
+    uint8_t extender_sysex_device_id{0x15};
+    std::string color_sysex_mode{"none"};  // "none" | "mcu_72_8color"
+    bool has_master_fader{false};
+    bool meter_enable_sysex{true};
+    bool vertical_meters{true};
+    std::string default_follow_mode{"linked"};
+    std::string default_bank_group{"mcu"};
+    std::map<uint8_t, std::string> soft_key_commands;  // MCU note -> Pro Tools GlobalCommand path
+};
+
 struct DeviceProfile {
     int api_version{1};
     std::string id;
@@ -45,13 +58,14 @@ struct DeviceProfile {
     std::string version{"1.0.0"};
     std::string author;
     std::string description;
-    std::string transport{"osc_udp"};
+    std::string transport{"osc_udp"};  // "osc_udp" | "midi_mcu"
     uint32_t default_bank_size{8};
     int64_t default_meter_fps{30};
     bool fallback_default_osc{true};
     bool builtin{false};
     std::vector<ProfileSettingDef> settings;
     std::vector<ProfileRoute> routes;
+    McuProfileConfig mcu;
 };
 
 struct ProfileImportResult {

@@ -1,0 +1,24 @@
+{
+  "api_version": 1,
+  "profile_id": "xtouch_mcu",
+  "mcu": {
+    "port_match": "X-Touch",
+    "sysex_device_id": 20,
+    "extender_sysex_device_id": 21,
+    "color_sysex_mode": "mcu_72_8color",
+    "has_master_fader": true,
+    "meter_enable_sysex": true,
+    "vertical_meters": true,
+    "default_follow_mode": "linked",
+    "default_bank_group": "xtouch"
+  },
+  "soft_keys": {
+    "f1": "Window/Mix",
+    "f2": "Window/Edit",
+    "f3": "Edit/Undo",
+    "f4": "Edit/Redo",
+    "f5": "File/Save",
+    "save": "File/Save",
+    "undo": "Edit/Undo"
+  }
+}

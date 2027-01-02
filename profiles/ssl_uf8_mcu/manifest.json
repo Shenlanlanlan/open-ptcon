@@ -1,0 +1,13 @@
+{
+  "api_version": 1,
+  "id": "ssl_uf8_mcu",
+  "name": "SSL UF8 (Logic / Reaper MCU Layer)",
+  "version": "1.0.0",
+  "author": "open-ptcon",
+  "description": "Solid State Logic UF8 via SSL 360° V-MIDI (Logic Pro or Reaper MCU DAW Layer). Supports 1-4 cascaded UF8 units (32 faders), lossless 14-bit faders, 2x56 TFT scribble strips, V-Pot Pan/Send/Plugin & Flip, and Pro Tools EUCON Soft Keys.",
+  "transport": "midi_mcu",
+  "settings": [
+    { "key": "bank_size", "label": "Strip Width", "type": "int", "default": 8, "min": 8, "max": 8 },
+    { "key": "meter_fps", "label": "Meter Max FPS", "type": "int", "default": 40, "min": 0, "max": 60 }
+  ]
+}

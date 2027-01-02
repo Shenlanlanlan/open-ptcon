@@ -13,16 +13,28 @@ find_package(Threads REQUIRED)
 
 # Platform isolation layer
 if(APPLE)
-    set(OPENDOF_PLATFORM_SRC src/platform/macos/platform_macos.cpp)
+    set(OPENDOF_PLATFORM_SRC
+        src/platform/macos/platform_macos.cpp
+        src/platform/macos/midi_coremidi.cpp
+    )
 elseif(WIN32)
-    set(OPENDOF_PLATFORM_SRC src/platform/win_stub/platform_win_stub.cpp)
+    set(OPENDOF_PLATFORM_SRC
+        src/platform/win_stub/platform_win_stub.cpp
+        src/platform/win_stub/midi_win_stub.cpp
+    )
 else()
-    set(OPENDOF_PLATFORM_SRC src/platform/macos/platform_macos.cpp)
+    set(OPENDOF_PLATFORM_SRC
+        src/platform/macos/platform_macos.cpp
+        src/platform/win_stub/midi_win_stub.cpp
+    )
 endif()
 
 add_library(opendof_platform STATIC ${OPENDOF_PLATFORM_SRC})
 target_include_directories(opendof_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(opendof_platform PUBLIC Threads::Threads)
+if(APPLE)
+    target_link_libraries(opendof_platform PUBLIC "-framework CoreMIDI" "-framework CoreFoundation")
+endif()
 
 # Core EuDOF / EUBM protocol engine (zero knowledge of OSC/Web/hardware)
 add_library(opendof_core STATIC
@@ -44,6 +56,8 @@ add_library(opendof_bridge_lib STATIC
     src/profiles/profile_registry.cpp
     src/adapters/osc_codec.cpp
     src/adapters/osc_udp_adapter.cpp
+    src/adapters/mcu_codec.cpp
+    src/adapters/midi_mcu_adapter.cpp
     src/adapters/web_ws_adapter.cpp
 )
 target_include_directories(opendof_bridge_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -69,3 +83,5 @@ add_opendof_test(test_p0_3_write_guard tests/cpp/test_p0_3_write_guard.cpp)
 add_opendof_test(test_bridge_osc tests/cpp/test_bridge_osc.cpp)
 add_opendof_test(test_m3_profiles_multidevice tests/cpp/test_m3_profiles_multidevice.cpp)
 target_compile_definitions(test_m3_profiles_multidevice PRIVATE OPENDOF_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+add_opendof_test(test_mcu_adapter tests/cpp/test_mcu_adapter.cpp)
+target_compile_definitions(test_mcu_adapter PRIVATE OPENDOF_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

@@ -257,6 +257,50 @@ std::optional<DeviceProfile> ProfileRegistry::parse_profile_objects(
         }
     }
 
+    // Parse optional MCU transport configuration block (`"mcu": {...}` & `"soft_keys": {...}`)
+    const JsonValue* mcu_obj = mapping_obj.is_object() ? mapping_obj.get("mcu") : nullptr;
+    if (!mcu_obj) mcu_obj = manifest_obj.get("mcu");
+    if (mcu_obj && mcu_obj->is_object()) {
+        prof.mcu.port_match = mcu_obj->get_string("port_match", "");
+        prof.mcu.sysex_device_id = static_cast<uint8_t>(mcu_obj->get_int("sysex_device_id", 0x14));
+        prof.mcu.extender_sysex_device_id = static_cast<uint8_t>(mcu_obj->get_int("extender_sysex_device_id", 0x15));
+        prof.mcu.color_sysex_mode = to_lower_copy(mcu_obj->get_string("color_sysex_mode", "none"));
+        prof.mcu.has_master_fader = mcu_obj->get_bool("has_master_fader", false);
+        prof.mcu.meter_enable_sysex = mcu_obj->get_bool("meter_enable_sysex", true);
+        prof.mcu.vertical_meters = mcu_obj->get_bool("vertical_meters", true);
+        prof.mcu.default_follow_mode = to_lower_copy(mcu_obj->get_string("default_follow_mode", "linked"));
+        prof.mcu.default_bank_group = mcu_obj->get_string("default_bank_group", prof.id);
+    }
+    const JsonValue* sk_obj = mapping_obj.is_object() ? mapping_obj.get("soft_keys") : nullptr;
+    if (!sk_obj) sk_obj = manifest_obj.get("soft_keys");
+    if (sk_obj && sk_obj->is_object()) {
+        for (const auto& [k, v] : *sk_obj->as_object()) {
+            if (!v.is_string()) continue;
+            int note = -1;
+            std::string kl = to_lower_copy(k);
+            if (kl == "f1") note = 0x36;
+            else if (kl == "f2") note = 0x37;
+            else if (kl == "f3") note = 0x38;
+            else if (kl == "f4") note = 0x39;
+            else if (kl == "f5") note = 0x3A;
+            else if (kl == "f6") note = 0x3B;
+            else if (kl == "f7") note = 0x3C;
+            else if (kl == "f8") note = 0x3D;
+            else if (kl == "save") note = 0x50;
+            else if (kl == "undo") note = 0x51;
+            else {
+                try {
+                    note = std::stoi(kl, nullptr, 0);
+                } catch (...) {
+                    note = -1;
+                }
+            }
+            if (note >= 0 && note <= 127) {
+                prof.mcu.soft_key_commands[static_cast<uint8_t>(note)] = v.as_string();
+            }
+        }
+    }
+
     const JsonValue* routes_val = nullptr;
     if (mapping_obj.is_object()) {
         if (mapping_obj.get("fallback_default_osc") != nullptr) {
@@ -266,6 +310,10 @@ std::optional<DeviceProfile> ProfileRegistry::parse_profile_objects(
     }
     if (!routes_val && manifest_obj.get("routes")) {
         routes_val = manifest_obj.get("routes");
+    }
+    if (prof.transport == "midi_mcu") {
+        // MCU profiles rely on canonical Logic Control / MCU wire mapping + declarative mcu/soft_keys overrides!
+        return prof;
     }
     if (!routes_val || !routes_val->is_array() || routes_val->as_array()->empty()) {
         if (err_out) *err_out = "mapping must contain a non-empty 'routes' array";
@@ -389,6 +437,12 @@ ProfileImportResult ProfileRegistry::import_profile_json(const std::string& json
         r_obj["profile_id"] = JsonValue{prof->id};
         if (const auto* r = mapping_ptr->get("routes")) {
             r_obj["routes"] = *r;
+        }
+        if (const auto* mcu = mapping_ptr->get("mcu")) {
+            r_obj["mcu"] = *mcu;
+        }
+        if (const auto* sk = mapping_ptr->get("soft_keys")) {
+            r_obj["soft_keys"] = *sk;
         }
         {
             std::ofstream mfs(target_dir / "manifest.json", std::ios::binary | std::ios::trunc);

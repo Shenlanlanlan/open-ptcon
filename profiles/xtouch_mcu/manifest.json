@@ -1,0 +1,13 @@
+{
+  "api_version": 1,
+  "id": "xtouch_mcu",
+  "name": "Behringer X-Touch (Standard MCU + 8-Color LCD)",
+  "version": "1.0.0",
+  "author": "open-ptcon",
+  "description": "Behringer X-Touch / X-Touch Extender over USB MIDI with 0x72 8-color RGB scribble strips, Master fader, and standard Logic Control MCU mapping.",
+  "transport": "midi_mcu",
+  "settings": [
+    { "key": "bank_size", "label": "Strip Width", "type": "int", "default": 8, "min": 8, "max": 8 },
+    { "key": "meter_fps", "label": "Meter Max FPS", "type": "int", "default": 35, "min": 0, "max": 60 }
+  ]
+}
