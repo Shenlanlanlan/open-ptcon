@@ -42,6 +42,7 @@ enum class ControlParam {
     PanParamNotify,
     DawFocusNotify,
     TracksUpdatedNotify,
+    DeviceIdentityNotify,
     Mute,
     Solo,
     Select,

@@ -30,6 +30,7 @@ public:
     void stop();
     uint16_t bound_port() const { return bound_port_; }
     void broadcast_ws_event(const OscMessage& msg);
+    void broadcast_control_event(const OscMessage& msg);
 
 private:
     void accept_loop();
@@ -49,6 +50,7 @@ private:
     std::mutex ws_send_mu_;
     std::mutex ws_clients_mu_;
     std::set<int> ws_clients_;
+    std::set<int> ws_control_clients_;
 };
 
 }  // namespace opendof::adapters

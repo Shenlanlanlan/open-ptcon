@@ -23,16 +23,19 @@
 </head>
 <body>
 <div class="bar">
-  <strong>opendof-bridge 测试台</strong>
+  <strong>open-ptcon 虚拟控台</strong>
+  <span class="badge" id="selfId" style="background:#155e75;color:#e0f2fe;font-weight:bold">控台: -</span>
+  <span class="badge" id="selfMode" style="color:#fcd34d">模式: -</span>
   <span class="badge" id="st">CONNECTING</span>
   <span class="badge" id="diag">diag: -</span>
   <button onclick="sendOsc('/bank/prev',[1])">◀ Bank Prev</button>
   <span id="boff">Offset: 0</span>
   <button onclick="sendOsc('/bank/next',[1])">Bank Next ▶</button>
   <button id="blink" class="on-sel" onclick="toggleBankLink()">Bank Link PT: ON</button>
-  <button onclick="sendOsc('/sync',[1])">全量刷新 /sync</button>
-  <a href="/panner" style="text-decoration:none"><button style="background:#1b4f72;border-color:#2e86de">🎛️ 环绕声声像器 (3D Panner)</button></a>
-  <a href="/devices" style="text-decoration:none"><button style="background:#2c3e50;border-color:#38bdf8">🧩 多设备 &amp; Profile</button></a>
+  <button onclick="sendOsc('/sync',[1])">刷新 /sync</button>
+  <button onclick="openSecondConsole()" style="background:#1e3a5f;border-color:#38bdf8">+ 新开虚拟控台</button>
+  <a href="/panner" target="_blank" style="text-decoration:none"><button style="background:#1b4f72;border-color:#2e86de">🎛️ 3D 声像器 ↗</button></a>
+  <a href="/devices" target="_blank" style="text-decoration:none"><button style="background:#2c3e50;border-color:#38bdf8">🧩 设备与协同管理 ↗</button></a>
 </div>
 
 <div class="bar">
@@ -85,7 +88,29 @@ for (let i = 1; i <= 8; i++) {
   stripsEl.appendChild(d);
 }
 
-const ws = new WebSocket(`ws://${location.host}/ws`);
+const urlParams = new URLSearchParams(location.search);
+const API_BASE = (urlParams.get('api') || window.OPEN_PTCON_API || '').replace(/\/+$/, '');
+const consoleId = (() => {
+  const fromUrl = urlParams.get('id');
+  if (fromUrl) { sessionStorage.setItem('open_ptcon_console_id', fromUrl); return fromUrl; }
+  const saved = sessionStorage.getItem('open_ptcon_console_id');
+  if (saved) return saved;
+  sessionStorage.setItem('open_ptcon_console_id', 'mixer-1');
+  return 'mixer-1';
+})();
+document.title = `open-ptcon 控台 [${consoleId}]`;
+document.getElementById('selfId').textContent = `🎛️ web:${consoleId}`;
+
+function openSecondConsole() {
+  const nextNum = (consoleId.match(/(\d+)$/) ? parseInt(RegExp.$1, 10) + 1 : 2);
+  const nextId = `mixer-${nextNum}`;
+  const qs = new URLSearchParams(location.search);
+  qs.set('id', nextId);
+  window.open(`${location.pathname}?${qs.toString()}`, '_blank');
+}
+
+const wsUrl = (API_BASE ? API_BASE.replace(/^http/, 'ws') : `ws://${location.host}`) + `/ws?id=${encodeURIComponent(consoleId)}`;
+const ws = new WebSocket(wsUrl);
 ws.onopen = () => { logMsg('SYS', 'WebSocket connected'); sendOsc('/sync',[1]); };
 ws.onclose = () => { document.getElementById('st').textContent = 'WS_CLOSED'; };
 ws.onmessage = (ev) => {
@@ -118,6 +143,21 @@ function sendPan3d() {
 }
 function applyOsc(addr, args) {
   if (addr === '/bridge/state') document.getElementById('st').textContent = args[0] || '-';
+  if (addr === '/bridge/self' && args.length >= 4) {
+    const parts = String(args[0]).split('|');
+    const devId = parts[0] || `web:${consoleId}`;
+    const modeMap = { independent: '独立', linked: '连体并机', mirror: '镜像同页', follow: '跟随选中' };
+    const modeLbl = modeMap[parts[1]] || parts[1] || '独立';
+    const grp = parts[2] || 'main';
+    const prof = parts[3] || 'default_osc';
+    const off = Number(args[1] || 0);
+    const sz = Number(args[2] || 8);
+    const ord = Number(args[3] || 0);
+    document.getElementById('selfId').textContent = `🎛️ ${devId}`;
+    document.getElementById('selfMode').textContent =
+      `${modeLbl}${parts[1] === 'linked' ? ` [${grp}#${ord}]` : (parts[1] === 'mirror' ? ` [${grp}]` : '')} · 轨 #${off + 1}–${off + sz} · ${prof}`;
+    document.getElementById('boff').textContent = `Offset: ${off} (#${off + 1}–${off + sz})`;
+  }
   if (addr === '/bank/offset') document.getElementById('boff').textContent = `Offset: ${args[0]}`;
   if (addr === '/bank/link_pt') {
     bankLinkPt = args[0] ? 1 : 0;
@@ -154,7 +194,7 @@ function logMsg(dir, text) {
 }
 setInterval(async () => {
   try {
-    const r = await fetch('/api/diagnostics');
+    const r = await fetch(`${API_BASE}/api/v1/diagnostics`);
     const j = await r.json();
     document.getElementById('diag').textContent =
       `LAN ${j.lan_ip} | ep=${j.conn_epoch} sess=${j.session_instance_id} topo=${j.topology_rev} slots=${j.active_slots} qFwd=${j.quarantined_forwarded}`;

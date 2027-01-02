@@ -193,6 +193,19 @@ void WebWsAdapter::broadcast_ws_event(const OscMessage& msg) {
     }
 }
 
+void WebWsAdapter::broadcast_control_event(const OscMessage& msg) {
+    std::vector<int> fds;
+    {
+        std::lock_guard<std::mutex> lk(ws_clients_mu_);
+        fds.assign(ws_control_clients_.begin(), ws_control_clients_.end());
+    }
+    if (fds.empty()) return;
+    std::string payload = osc_to_json(msg);
+    for (int fd : fds) {
+        send_ws_text(fd, payload);
+    }
+}
+
 void WebWsAdapter::handle_client(int fd) {
     char req_buf[4096];
     ssize_t n = ::recv(fd, req_buf, sizeof(req_buf) - 1, 0);
@@ -202,6 +215,42 @@ void WebWsAdapter::handle_client(int fd) {
     }
     req_buf[n] = '\0';
     std::string req(req_buf, static_cast<size_t>(n));
+
+    // Parse WebSocket query parameters (`?role=control` or `?id=mixer-1`) so management/panner pages
+    // NEVER register as fake mixer consoles, and named consoles keep persistent identity across reloads!
+    std::string ws_role = "surface";
+    std::string ws_custom_id;
+    {
+        size_t sp1 = req.find(' ');
+        size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
+        if (sp1 != std::string::npos && sp2 != std::string::npos) {
+            std::string ws_url = req.substr(sp1 + 1, sp2 - sp1 - 1);
+            if (auto qp = ws_url.find('?'); qp != std::string::npos) {
+                std::string qs = ws_url.substr(qp + 1);
+                size_t p = 0;
+                while (p < qs.size()) {
+                    size_t amp = qs.find('&', p);
+                    std::string kv = (amp == std::string::npos) ? qs.substr(p) : qs.substr(p, amp - p);
+                    size_t eq = kv.find('=');
+                    if (eq != std::string::npos) {
+                        std::string k = kv.substr(0, eq);
+                        std::string v = kv.substr(eq + 1);
+                        if (k == "role") ws_role = v;
+                        else if (k == "id") {
+                            for (char c : v) {
+                                if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == ':') {
+                                    ws_custom_id.push_back(c);
+                                }
+                            }
+                            if (ws_custom_id.size() > 32) ws_custom_id.resize(32);
+                        }
+                    }
+                    if (amp == std::string::npos) break;
+                    p = amp + 1;
+                }
+            }
+        }
+    }
 
     if (req.find("Upgrade: websocket") != std::string::npos ||
         req.find("Upgrade: WebSocket") != std::string::npos) {
@@ -225,24 +274,35 @@ void WebWsAdapter::handle_client(int fd) {
             return;
         }
 
+        const bool is_control_only = (ws_role == "control");
         {
             std::lock_guard<std::mutex> lk(ws_clients_mu_);
             ws_clients_.insert(fd);
+            if (is_control_only) ws_control_clients_.insert(fd);
         }
-        const std::string dev_id = "web:" + std::to_string(next_client_id_.fetch_add(1));
-        bridge::DeviceViewConfig cfg;
-        cfg.device_id = dev_id;
-        cfg.transport = "web_ws";
-        cfg.profile_id = "default_osc";
-        cfg.bank_size = 8;
-        bridge_.register_device(cfg, [this, fd, dev_id](const bridge::BridgeAction& act) {
-            std::vector<OscMessage> msgs = profiles_
-                ? profiles_->translate_outbound(bridge_.get_device_profile(dev_id), act)
-                : bridge_action_to_osc(act);
-            for (const auto& om : msgs) {
-                send_ws_text(fd, osc_to_json(om));
-            }
-        });
+        const std::string dev_id = is_control_only
+            ? ("ctrl:" + std::to_string(next_client_id_.fetch_add(1)))
+            : (!ws_custom_id.empty()
+                   ? (ws_custom_id.rfind("web:", 0) == 0 ? ws_custom_id : ("web:" + ws_custom_id))
+                   : ("web:mixer-" + std::to_string(next_client_id_.fetch_add(1))));
+        if (!is_control_only) {
+            bridge::DeviceViewConfig cfg;
+            cfg.device_id = dev_id;
+            cfg.transport = "web_ws";
+            cfg.profile_id = "default_osc";
+            cfg.bank_size = 8;
+            bridge_.register_device(cfg, [this, fd, dev_id](const bridge::BridgeAction& act) {
+                std::vector<OscMessage> msgs = profiles_
+                    ? profiles_->translate_outbound(bridge_.get_device_profile(dev_id), act)
+                    : bridge_action_to_osc(act);
+                for (const auto& om : msgs) {
+                    send_ws_text(fd, osc_to_json(om));
+                }
+            });
+        } else {
+            // Control/panner client: still receive host state immediately without taking a mixer strip slot!
+            send_ws_text(fd, osc_to_json({"/bridge/state", {core::host_state_name(engine_.host_state())}}));
+        }
 
         while (running_.load()) {
             uint8_t hdr[2];
@@ -325,8 +385,11 @@ void WebWsAdapter::handle_client(int fd) {
         {
             std::lock_guard<std::mutex> lk(ws_clients_mu_);
             ws_clients_.erase(fd);
+            ws_control_clients_.erase(fd);
         }
-        bridge_.unregister_device(dev_id);
+        if (!is_control_only) {
+            bridge_.unregister_device(dev_id);
+        }
         ::close(fd);
         return;
     }

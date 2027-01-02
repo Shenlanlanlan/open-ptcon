@@ -56,6 +56,11 @@ int main(int argc, char** argv) {
     bridge.set_devices_changed_callback([&web](size_t count) {
         web.broadcast_ws_event({"/bridge/devices_changed", {static_cast<int32_t>(count)}});
     });
+    bridge.set_global_event_callback([&web](const opendof::bridge::BridgeAction& act) {
+        for (const auto& om : opendof::adapters::bridge_action_to_osc(act)) {
+            web.broadcast_control_event(om);
+        }
+    });
 
     if (!osc.start()) {
         std::cerr << "[opendof-bridge] Failed to bind OSC UDP port " << osc_port << "\n";

@@ -206,6 +206,21 @@ int main() {
 
         EXPECT_EQ(sb.list_devices().size(), 3u);
 
+        // Persistent saved config across disconnect/reconnect of a named console (e.g. web:mixer-1)
+        bridge::DeviceConfigPatch persist_patch;
+        persist_patch.profile_id = "touchosc_simple";
+        persist_patch.follow_mode = bridge::DeviceFollowMode::Mirror;
+        persist_patch.bank_group = "studio_a";
+        persist_patch.bank_offset = 8;
+        EXPECT_TRUE(sb.update_device_config("focus_strip", persist_patch));
+        sb.unregister_device("focus_strip");
+        sb.register_device(c_cfg, [](const bridge::BridgeAction&) {});
+        auto restored = sb.get_device_view("focus_strip");
+        EXPECT_EQ(restored.profile_id, "touchosc_simple");
+        EXPECT_TRUE(restored.follow_mode == bridge::DeviceFollowMode::Mirror);
+        EXPECT_EQ(restored.bank_group, "studio_a");
+        EXPECT_EQ(restored.bank_offset, 8u);
+
         // 5. M4 Coexistence mode switching (Auto / Standalone / CoexistPassive)
         EXPECT_TRUE(eng.coexistence_status().mode == core::CoexistenceMode::Auto);
         eng.set_coexistence_mode(core::CoexistenceMode::CoexistPassive);

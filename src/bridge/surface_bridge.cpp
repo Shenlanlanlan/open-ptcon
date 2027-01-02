@@ -51,6 +51,11 @@ void SurfaceBridge::set_devices_changed_callback(DevicesChangedCb cb) {
     devices_changed_cb_ = std::move(cb);
 }
 
+void SurfaceBridge::set_global_event_callback(GlobalEventCb cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    global_event_cb_ = std::move(cb);
+}
+
 void SurfaceBridge::notify_devices_changed(size_t count) {
     DevicesChangedCb cb;
     {
@@ -60,6 +65,15 @@ void SurfaceBridge::notify_devices_changed(size_t count) {
     if (cb) cb(count);
 }
 
+void SurfaceBridge::emit_global_event(const BridgeAction& act) {
+    GlobalEventCb cb;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cb = global_event_cb_;
+    }
+    if (cb) cb(act);
+}
+
 void SurfaceBridge::register_device(const DeviceViewConfig& cfg, DeviceSendFn send_fn) {
     std::vector<std::string> to_snapshot;
     size_t cnt = 0;
@@ -67,6 +81,18 @@ void SurfaceBridge::register_device(const DeviceViewConfig& cfg, DeviceSendFn se
         std::lock_guard<std::mutex> lk(mu_);
         auto& slot = devices_[cfg.device_id];
         slot.cfg = cfg;
+        // Restore persisted view settings if this named console previously reconnected/navigated!
+        if (auto sit = saved_configs_.find(cfg.device_id); sit != saved_configs_.end()) {
+            const auto& saved = sit->second;
+            slot.cfg.profile_id = saved.profile_id;
+            slot.cfg.follow_mode = saved.follow_mode;
+            slot.cfg.bank_group = saved.bank_group;
+            slot.cfg.group_order = saved.group_order;
+            slot.cfg.bank_size = saved.bank_size;
+            slot.cfg.bank_offset = saved.bank_offset;
+            slot.cfg.bank_link_pt = saved.bank_link_pt;
+            slot.cfg.meter_min_interval_ms = saved.meter_min_interval_ms;
+        }
         if (slot.cfg.profile_id.empty()) slot.cfg.profile_id = "default_osc";
         if (slot.cfg.bank_group.empty()) slot.cfg.bank_group = "main";
         slot.send_fn = std::move(send_fn);
@@ -450,6 +476,20 @@ void SurfaceBridge::send_full_snapshot(const std::string& device_id) {
     bl.bool_val = dev.cfg.bank_link_pt;
     dev.egress.push_reliable(std::move(bl));
 
+    // Push self identity & cooperation mode so Web/Desktop consoles always know which desk they are!
+    BridgeAction id_act;
+    id_act.device_id = device_id;
+    id_act.source = ActionSource::HostFeedback;
+    id_act.op_kind = ActionOpKind::StateNotify;
+    id_act.target_mode = TargetMode::BridgeSystem;
+    id_act.param = ControlParam::DeviceIdentityNotify;
+    id_act.text_val = dev.cfg.device_id + "|" + follow_mode_name(dev.cfg.follow_mode) + "|" +
+                      dev.cfg.bank_group + "|" + dev.cfg.profile_id;
+    id_act.bank_slot_index = dev.cfg.bank_offset;
+    id_act.sub_slot_index = dev.cfg.bank_size;
+    id_act.int_val = dev.cfg.group_order;
+    dev.egress.push_reliable(std::move(id_act));
+
     for (uint32_t i = 0; i < dev.cfg.bank_size; ++i) {
         uint32_t idx = dev.cfg.bank_offset + i;
         BridgeAction nm;
@@ -537,6 +577,14 @@ void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
         for (const auto& id : dev_ids) {
             send_full_snapshot(id);
         }
+        BridgeAction gtu;
+        gtu.source = ActionSource::HostFeedback;
+        gtu.op_kind = ActionOpKind::StateNotify;
+        gtu.target_mode = TargetMode::BridgeSystem;
+        gtu.param = ControlParam::TracksUpdatedNotify;
+        gtu.int_val = static_cast<int32_t>(trks.size());
+        gtu.timestamp_ms = ev.event_mono_ms;
+        emit_global_event(gtu);
         return;
     }
 
@@ -620,28 +668,41 @@ void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
         for (const auto& id : moved_devs) {
             send_full_snapshot(id);
         }
+        BridgeAction gfa;
+        gfa.source = ActionSource::HostFeedback;
+        gfa.op_kind = ActionOpKind::StateNotify;
+        gfa.target_mode = TargetMode::BridgeSystem;
+        gfa.param = ControlParam::DawFocusNotify;
+        gfa.int_val = static_cast<int32_t>(ev.track_index);
+        gfa.text_val = ev.display_text;
+        gfa.timestamp_ms = ev.event_mono_ms;
+        emit_global_event(gfa);
         return;
     }
 
     if (ev.kind == core::HostFeedbackEvent::Kind::PanParamChanged) {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto& [dev_id, dev] : devices_) {
-            BridgeAction a;
-            a.device_id = dev_id;
-            a.source = ActionSource::HostFeedback;
-            a.op_kind = ActionOpKind::StateNotify;
-            a.target_mode = TargetMode::BridgeSystem;
-            a.param = ControlParam::PanParamNotify;
-            a.bank_slot_index = ev.track_index;
-            a.int_val = static_cast<int32_t>(ev.raw_int);
-            a.sub_slot_index = ev.max_val;
-            a.text_val = ev.switch_name;
-            a.extra_text = ev.display_text;
-            a.timestamp_ms = ev.event_mono_ms;
-            dev.egress.push_continuous("panp:" + std::to_string(ev.track_index) + ":" + ev.switch_name, std::move(a));
+        BridgeAction ga;
+        ga.source = ActionSource::HostFeedback;
+        ga.op_kind = ActionOpKind::StateNotify;
+        ga.target_mode = TargetMode::BridgeSystem;
+        ga.param = ControlParam::PanParamNotify;
+        ga.bank_slot_index = ev.track_index;
+        ga.int_val = static_cast<int32_t>(ev.raw_int);
+        ga.sub_slot_index = ev.max_val;
+        ga.text_val = ev.switch_name;
+        ga.extra_text = ev.display_text;
+        ga.timestamp_ms = ev.event_mono_ms;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& [dev_id, dev] : devices_) {
+                BridgeAction a = ga;
+                a.device_id = dev_id;
+                dev.egress.push_continuous("panp:" + std::to_string(ev.track_index) + ":" + ev.switch_name, std::move(a));
+            }
+            egress_dirty_ = true;
+            egress_cv_.notify_one();
         }
-        egress_dirty_ = true;
-        egress_cv_.notify_one();
+        emit_global_event(ga);
         return;
     }
 
@@ -821,6 +882,7 @@ bool SurfaceBridge::update_device_config(const std::string& device_id, const Dev
         if (patch.bank_link_pt.has_value()) dev.cfg.bank_link_pt = *patch.bank_link_pt;
         if (patch.meter_min_interval_ms.has_value()) dev.cfg.meter_min_interval_ms = *patch.meter_min_interval_ms;
         dev.cfg.device_view_rev += 1;
+        saved_configs_[device_id] = dev.cfg;
 
         if (dev.cfg.follow_mode == DeviceFollowMode::LinkedBank && !dev.cfg.bank_group.empty()) {
             // Find current group anchor offset (from existing linked peers if any, else this device)

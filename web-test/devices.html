@@ -102,9 +102,10 @@
 <body>
 <div class="wrap">
   <div class="topbar">
-    <a href="/"><button>← 调音台</button></a>
-    <a href="/panner"><button>🎛️ 环绕声声像器</button></a>
-    <strong>多设备协同 &amp; Profile 插件管理</strong>
+    <a href="/?id=mixer-1" target="_blank"><button>🎛️ 打开控台 #1 ↗</button></a>
+    <a href="/?id=mixer-2" target="_blank"><button>🎛️ 打开控台 #2 ↗</button></a>
+    <a href="/panner" target="_blank"><button>🎯 3D 声像器 ↗</button></a>
+    <strong>多设备协同 &amp; Profile 控制面</strong>
     <span class="pill ok" id="diagPill">loading...</span>
     <button onclick="refreshAll()" style="margin-left:auto">刷新全部</button>
   </div>
@@ -129,8 +130,18 @@
       <button id="cm_auto" onclick="setCoexMode('auto')">自动护航 (Auto · 推荐)</button>
       <button id="cm_coexist_passive" onclick="setCoexMode('coexist_passive')">S1 共存被动让权 (Passive)</button>
       <button id="cm_standalone" onclick="setCoexMode('standalone')">独立全控 (Standalone)</button>
+      <span class="pill ok" id="coexFocus">S1/PT 当前焦点轨: 等待点击...</span>
       <span class="hint" id="coexNode" style="margin-left:auto">Node ID: -</span>
     </div>
+    <details style="margin-top:6px;font-size:11px;color:#cbd5e1">
+      <summary style="cursor:pointer;color:#38bdf8">📖 如何实测与 Avid S1 共存？（点击展开 4 步实操清单）</summary>
+      <ol style="margin:6px 0 2px 18px;line-height:1.6;color:#9fb0c7">
+        <li>保持 Pro Tools 和本后端同时运行，再打开官方 <code>EuControl.app</code> 让 Avid S1 亮屏上线——上方 <b>EuControl</b> 应变为「运行中」，<b>0x71 护航</b> 自动变为「已让权给 S1」。</li>
+        <li><b>测焦点同步</b>：在 Avid S1 实体控台上按不同轨道的 <code>SEL</code>，观察上方「S1/PT 当前焦点轨」和 <code>/panner</code> 声像器是否实时跟着切换。</li>
+        <li><b>测互不抢页</b>：在 <code>/?id=mixer-1</code> 网页控台点 <code>Bank Next</code> 翻页，确认 Avid S1 实体推子<b>不会被强行拉偏</b>；反过来在 S1 上翻页，确认网页控台不会掉线。</li>
+        <li><b>测双向联动</b>：拉动 Avid S1 第 1 路电动推子，看 <code>/?id=mixer-1</code> 同轨道推子是否实时跟着动；再拖网页推子，看 S1 电动推子是否平滑跟上。</li>
+      </ol>
+    </details>
   </div>
 
   <!-- Connected Devices & Multi-Device Cooperation Modes -->
@@ -202,8 +213,8 @@
 const API_BASE = (new URLSearchParams(location.search).get('api') || window.OPEN_PTCON_API || '').replace(/\/+$/, '');
 const apiUrl = (path) => `${API_BASE}${path}`;
 const wsUrl = () => {
-  if (API_BASE) return API_BASE.replace(/^http/, 'ws') + '/ws';
-  return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
+  if (API_BASE) return API_BASE.replace(/^http/, 'ws') + '/ws?role=control';
+  return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?role=control`;
 };
 
 let profiles = [];
@@ -463,6 +474,11 @@ function connectControlEvents() {
         if (m.addr === '/bridge/devices_changed') loadDevices();
         else if (m.addr === '/bridge/profiles_changed') { loadProfiles(); loadDevices(); }
         else if (m.addr === '/bridge/coexistence_changed') loadCoexistence();
+        else if (m.addr === '/panner/focus' && m.args && m.args.length >= 1) {
+          const fIdx = Number(m.args[0]) + 1;
+          const fName = m.args[1] || '';
+          document.getElementById('coexFocus').textContent = `S1/PT 当前焦点轨: #${fIdx} ${fName}`;
+        }
       } catch (_) {}
     };
     ws.onclose = () => setTimeout(connectControlEvents, 2000);

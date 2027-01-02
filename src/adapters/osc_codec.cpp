@@ -459,6 +459,14 @@ std::vector<OscMessage> bridge_action_to_osc(const bridge::BridgeAction& action)
         case bridge::ControlParam::TracksUpdatedNotify:
             out.push_back({"/panner/tracks_updated", {action.int_val}});
             break;
+        case bridge::ControlParam::DeviceIdentityNotify:
+            out.push_back({"/bridge/self", {
+                action.text_val,
+                static_cast<int32_t>(action.bank_slot_index),
+                static_cast<int32_t>(action.sub_slot_index),
+                action.int_val
+            }});
+            break;
         default:
             break;
     }
