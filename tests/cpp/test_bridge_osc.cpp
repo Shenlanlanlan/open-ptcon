@@ -234,6 +234,63 @@ int main() {
             EXPECT_TRUE(dj.find("\"action_to_host_confirm_ms\"") != std::string::npos);
             EXPECT_TRUE(dj.find("\"host_auto_to_device_rx_ms\"") != std::string::npos);
             EXPECT_TRUE(engine.metrics().compute_latency_stats("host_auto_to_device_rx_ms").count >= 1u);
+
+            // 5f. Reconnect auto-reacquire strip & meter regression guard:
+            // After HostState drops out of READY and TracksUpdated arrives with identical TrackKeys,
+            // SurfaceBridge MUST clear cached current_strip_tracks and re-acquire all visible strips!
+            using namespace opendof::core;
+            using namespace opendof::bridge;
+            struct CountingCoreMock : public ICoreEngine {
+                std::vector<TrackSnapshot> trks;
+                IdentitySnapshot id;
+                HostState st{HostState::Ready};
+                size_t acquire_calls{0};
+                size_t release_calls{0};
+                void set_feedback_callback(FeedbackCb) override {}
+                HostState host_state() const override { return st; }
+                IdentitySnapshot identity() const override { return id; }
+                std::vector<TrackSnapshot> tracks() const override { return trks; }
+                std::string session_name() const override { return "Mock"; }
+                bool acquire_strip(const TrackKey&, const std::string&) override { acquire_calls++; return true; }
+                bool release_strip(const TrackKey&, const std::string&) override { release_calls++; return true; }
+                void notify_bank_leftmost(const TrackKey&, uint32_t) override {}
+                bool begin_fader_touch(const std::string&, uint64_t, const TrackKey&, bool) override { return true; }
+                bool set_fader_norm(const std::string&, uint64_t, const TrackKey&, float) override { return true; }
+                bool end_fader_touch(const std::string&, uint64_t, const TrackKey&) override { return true; }
+                bool set_pan_norm(const std::string&, uint64_t, const TrackKey&, float) override { return true; }
+                bool set_pan_3d(const std::string&, uint64_t, const TrackKey&, float, float, float) override { return true; }
+                bool set_track_switch(const std::string&, const TrackKey&, const std::string&, bool, bool) override { return true; }
+                bool set_transport(const std::string&, const std::string&, bool) override { return true; }
+                void on_device_disconnected(const std::string&) override {}
+                void tick_timeouts(int64_t) override {}
+                std::string diagnostics_json() const override { return "{}"; }
+            } mock_core;
+            mock_core.id.conn_epoch = 1;
+            for (uint32_t i = 0; i < 8; ++i) {
+                TrackSnapshot ts;
+                ts.index = i;
+                ts.key = {1000u + i, 1u, "{G-" + std::to_string(i) + "}"};
+                ts.name = "Trk " + std::to_string(i + 1);
+                mock_core.trks.push_back(ts);
+            }
+            SurfaceBridge b_rec(mock_core);
+            DeviceViewConfig vcfg;
+            vcfg.device_id = "uf8-rec-test";
+            vcfg.bank_size = 8;
+            b_rec.register_device(vcfg, [](const BridgeAction&) { return true; });
+            EXPECT_EQ(mock_core.acquire_calls, 8u);
+
+            // Simulate disconnect + reconnect to SAME TrackKeys with conn_epoch 1 -> 2!
+            HostFeedbackEvent ev_down;
+            ev_down.kind = HostFeedbackEvent::Kind::HostStateChanged;
+            ev_down.host_state = HostState::SessionLoadingOrReconnecting;
+            b_rec.on_host_feedback(ev_down);
+
+            mock_core.id.conn_epoch = 2;
+            HostFeedbackEvent ev_up;
+            ev_up.kind = HostFeedbackEvent::Kind::TracksUpdated;
+            b_rec.on_host_feedback(ev_up);
+            EXPECT_EQ(mock_core.acquire_calls, 16u);  // All 8 strips freshly re-acquired!
         }
 
         engine.stop();

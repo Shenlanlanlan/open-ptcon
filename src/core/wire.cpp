@@ -334,6 +334,27 @@ std::vector<uint8_t> build_control_value_0046(uint32_t pt_node_id, uint32_t pt_h
     return pack_dof(OBJ_ENGINE, IFACE_ENGINE, 0, 0x0046, KIND_ENGINE, pay);
 }
 
+bool is_control_value_0046_frame(const uint8_t* frame, size_t len) {
+    if (!frame || len != 136u) return false;
+    if (read_u32_be(frame + 8) != IFACE_ENGINE) return false;
+    if (read_u16_be(frame + 16) != 0x0046u) return false;
+    const uint32_t w4 = read_u32_be(frame + 20 + 4 * 4);
+    const uint32_t w10 = read_u32_be(frame + 20 + 10 * 4);
+    const uint32_t w14 = read_u32_be(frame + 20 + 14 * 4);
+    const uint32_t w15 = read_u32_be(frame + 20 + 15 * 4);
+    return (w4 == 1u || w4 == 2u) && w10 == 0u && w14 == 0u && w15 == 0u;
+}
+
+bool patch_control_value_0046_seq(uint8_t* frame, size_t len, uint32_t seq) {
+    if (!is_control_value_0046_frame(frame, len)) return false;
+    constexpr size_t kSeqOff = 20 + 18 * 4;  // 92
+    frame[kSeqOff + 0] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+    frame[kSeqOff + 1] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+    frame[kSeqOff + 2] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+    frame[kSeqOff + 3] = static_cast<uint8_t>(seq & 0xFFu);
+    return true;
+}
+
 std::vector<uint8_t> build_processor_attr_006f(uint32_t pt_node_id, uint32_t track_hid, uint32_t track_gen,
                                                uint32_t our_node_id, uint32_t local_proc_id,
                                                uint32_t attr_id, uint32_t value, uint32_t local_proc_gen) {

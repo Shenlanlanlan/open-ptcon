@@ -126,6 +126,20 @@ bool EuDOFEngine::start(bool async_connect) {
 }
 
 void EuDOFEngine::teardown_live_connection() {
+    // Gracefully unassign active strip processors BEFORE dropping TCP/mDNS so Pro Tools doesn't log BrokenPipe storms!
+    if (!dry_run_ && !rpc_tainted_.load() && pt_node_id_ != 0) {
+        auto active = topology_.active_slots_snapshot();
+        if (!active.empty()) {
+            std::string off_err;
+            for (const auto& sl : active) {
+                (void)wire_send_tcp(wire::build_processor_attr_006f(
+                                        pt_node_id_, sl.track.handle_id, sl.track.handle_gen,
+                                        our_node_id_, sl.local_proc_id, 0x0B, 0, sl.local_proc_gen),
+                                    off_err);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    }
     conn_active_.store(false);
     cb_alive_.store(false);
     cb_ready_cv_.notify_all();
@@ -216,6 +230,7 @@ void EuDOFEngine::stop() {
 
 void EuDOFEngine::supervisor_loop() {
     int64_t next_reconnect_ms = 0;
+    int focus_poll_fail_streak = 0;
     while (running_.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
         if (!running_.load()) break;
@@ -233,8 +248,9 @@ void EuDOFEngine::supervisor_loop() {
                 continue;
             }
             set_host_state(HostState::SessionLoadingOrReconnecting);
-            topology_.handle_host_disconnected();
             teardown_live_connection();
+            topology_.handle_host_disconnected();
+            focus_poll_fail_streak = 0;
             if (connect_and_attach_live()) {
                 refresh_requested_.store(false);
                 next_reconnect_ms = 0;
@@ -268,9 +284,16 @@ void EuDOFEngine::supervisor_loop() {
                 return std::nullopt;
             };
 
-            // 1) 0x7F: DAW Click Focus
+            // 1) 0x7F: DAW Click Focus (non-fatal single timeout; escalate only after 3 consecutive misses!)
             auto rf = rpc_call(wire::build_get_node_str_attr_0001(wire::ATTR_NODE_DAW_CLICK_FOCUS),
-                               wire::IFACE_ATTR, 0x0001, 1200);
+                               wire::IFACE_ATTR, 0x0001, 1500, false);
+            if (!rf.has_value()) {
+                if (++focus_poll_fail_streak >= 3) {
+                    rpc_tainted_.store(true);
+                }
+                continue;
+            }
+            focus_poll_fail_streak = 0;
             if (rf.has_value()) {
                 std::string raw_pid = wire::parse_utf16be_len_prefixed_reply(rf->payload);
                 bool changed = false;
@@ -301,7 +324,7 @@ void EuDOFEngine::supervisor_loop() {
 
             // 2) 0x71: DAW Leftmost Bank Track (reflects Mix Window / Avid S1 bank & nudge position!)
             auto rl = rpc_call(wire::build_get_node_str_attr_0001(wire::ATTR_NODE_LEFTMOST_BANK),
-                               wire::IFACE_ATTR, 0x0001, 1200);
+                               wire::IFACE_ATTR, 0x0001, 1500, false);
             if (rl.has_value()) {
                 std::string raw_pid = wire::parse_utf16be_len_prefixed_reply(rl->payload);
                 bool changed = false;
@@ -332,7 +355,7 @@ void EuDOFEngine::supervisor_loop() {
 
             // 3) 0x4D: Attention Track (diagnostic & S1 attention tracking)
             auto ra = rpc_call(wire::build_get_node_str_attr_0001(wire::ATTR_NODE_ATTENTION_TRACK),
-                               wire::IFACE_ATTR, 0x0001, 1200);
+                               wire::IFACE_ATTR, 0x0001, 1500, false);
             if (ra.has_value()) {
                 std::string raw_pid = wire::parse_utf16be_len_prefixed_reply(ra->payload);
                 bool changed = false;
@@ -473,6 +496,7 @@ bool EuDOFEngine::connect_and_attach_live() {
     {
         std::lock_guard<std::mutex> lk(tcp_send_mu_);
         tcp_fd_ = fd;
+        wire_seq_.store(1);
         rpc_tainted_.store(false);
         rpc_framer_.clear();
         rpc_rx_queue_.clear();
@@ -596,9 +620,30 @@ bool EuDOFEngine::connect_and_attach_live() {
 
 std::optional<wire::DofFrame> EuDOFEngine::rpc_call(const std::vector<uint8_t>& req_frame,
                                                     uint32_t expect_iface, uint16_t expect_meth,
-                                                    int timeout_ms) {
+                                                    int timeout_ms, bool taint_on_timeout) {
     std::lock_guard<std::mutex> rlk(rpc_mu_);
     if (rpc_tainted_.load()) return std::nullopt;
+
+    // Drain any already-readable stale/unsolicited frames on tcp_fd_ before sending this synchronous RPC
+    // so late fire-and-forget replies never desync the request/reply pairing!
+    uint8_t buf[65536];
+    rpc_rx_queue_.clear();
+    while (tcp_fd_ >= 0) {
+        pollfd dpfd{tcp_fd_, POLLIN, 0};
+        if (::poll(&dpfd, 1, 0) <= 0 || !(dpfd.revents & POLLIN)) break;
+        ssize_t dn = ::recv(tcp_fd_, buf, sizeof(buf), 0);
+        if (dn <= 0) {
+            rpc_tainted_.store(true);
+            return std::nullopt;
+        }
+        std::string ferr;
+        (void)rpc_framer_.feed(buf, static_cast<size_t>(dn), ferr);
+        if (!ferr.empty()) {
+            rpc_tainted_.store(true);
+            return std::nullopt;
+        }
+    }
+
     std::string err;
     if (!wire_send_tcp(req_frame, err)) {
         rpc_tainted_.store(true);
@@ -606,11 +651,19 @@ std::optional<wire::DofFrame> EuDOFEngine::rpc_call(const std::vector<uint8_t>& 
     }
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    uint8_t buf[65536];
-    while (rpc_rx_queue_.empty()) {
+    while (true) {
+        while (!rpc_rx_queue_.empty()) {
+            auto rep = std::move(rpc_rx_queue_.front());
+            rpc_rx_queue_.erase(rpc_rx_queue_.begin());
+            if (rep.iface == expect_iface && rep.meth == expect_meth) {
+                return rep;
+            }
+            // Skip unrelated/async replies on the shared TCP pipe instead of tearing down the whole connection!
+        }
+
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
-            rpc_tainted_.store(true);
+            if (taint_on_timeout) rpc_tainted_.store(true);
             return std::nullopt;
         }
         int rem_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
@@ -634,14 +687,6 @@ std::optional<wire::DofFrame> EuDOFEngine::rpc_call(const std::vector<uint8_t>& 
         }
         for (auto& f : frames) rpc_rx_queue_.push_back(std::move(f));
     }
-
-    auto rep = std::move(rpc_rx_queue_.front());
-    rpc_rx_queue_.erase(rpc_rx_queue_.begin());
-    if (rep.iface != expect_iface || rep.meth != expect_meth) {
-        rpc_tainted_.store(true);
-        return std::nullopt;
-    }
-    return rep;
 }
 
 void EuDOFEngine::callback_server_loop(int listen_fd, uint64_t epoch) {
@@ -745,6 +790,21 @@ void EuDOFEngine::udp_meter_loop(int udp_fd, uint64_t epoch) {
 
 bool EuDOFEngine::refresh_tracks_live() {
     if (dry_run_) return true;
+
+    // Pause fire-and-forget write queue during track enumeration so 85+ ops/sec fader storms
+    // NEVER contend with or starve 0x0015 live topology refresh RPCs!
+    struct ScopedQueuePause {
+        OrderedSendQueue& q;
+        bool active{true};
+        explicit ScopedQueuePause(OrderedSendQueue& q_) : q(q_) { q.set_paused(true); }
+        void resume() {
+            if (active) {
+                q.set_paused(false);
+                active = false;
+            }
+        }
+        ~ScopedQueuePause() { resume(); }
+    } queue_pause(send_queue_);
 
     // Query 0x000A session metadata FIRST so same-GUID clone switches are caught via full session path/name signature!
     std::string live_session_sig;
@@ -902,6 +962,7 @@ bool EuDOFEngine::refresh_tracks_live() {
 
     // Emit initial topology + READY IMMEDIATELY (~1s even on 60+ track sessions!) so hardware LCDs,
     // real-time meters, faders, and switches come alive right away instead of sitting blank for 10+ seconds!
+    queue_pause.resume();
     auto updated = topology_.tracks_snapshot();
     if (!updated.empty()) {
         set_host_state(HostState::Ready);
@@ -1756,7 +1817,7 @@ bool EuDOFEngine::bind_subblock_params_live(uint32_t blk_hid, uint32_t blk_gen, 
     if (activate) {
         std::string aerr;
         wire_send_tcp(wire::build_activate_subblock_0046(
-                          pt_node_id_, blk_hid, blk_gen, our_node_id_, *base_opt, wire_seq_.fetch_add(1)), aerr);
+                          pt_node_id_, blk_hid, blk_gen, our_node_id_, *base_opt, subblock_seq_.fetch_add(1)), aerr);
     }
     if (raw_out) *raw_out = r41->payload;
     slots_out = wire::parse_0041_slots(r41->payload, pt_node_id_);
@@ -1772,7 +1833,7 @@ std::optional<wire::TsilUpdate> EuDOFEngine::nudge_knob_live(uint32_t param_hid,
     }
     std::string err;
     wire_send_tcp(wire::build_control_value_0046(
-                      pt_node_id_, param_hid, param_gen, our_node_id_, 1u, 1u, 1u, wire_seq_.fetch_add(1)), err);
+                      pt_node_id_, param_hid, param_gen, our_node_id_, 1u, 1u, 1u, 0u), err);
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     {
         std::lock_guard<std::mutex> lk(tsil_mu_);
@@ -1780,10 +1841,10 @@ std::optional<wire::TsilUpdate> EuDOFEngine::nudge_knob_live(uint32_t param_hid,
     }
     wire_send_tcp(wire::build_control_value_0046(
                       pt_node_id_, param_hid, param_gen, our_node_id_,
-                      static_cast<uint32_t>(delta), 0u, 2u, wire_seq_.fetch_add(1)), err);
+                      static_cast<uint32_t>(delta), 0u, 2u, 0u), err);
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
     wire_send_tcp(wire::build_control_value_0046(
-                      pt_node_id_, param_hid, param_gen, our_node_id_, 0u, 1u, 1u, wire_seq_.fetch_add(1)), err);
+                      pt_node_id_, param_hid, param_gen, our_node_id_, 0u, 1u, 1u, 0u), err);
 
     std::unique_lock<std::mutex> lk(tsil_mu_);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
@@ -1798,10 +1859,10 @@ bool EuDOFEngine::confirm_assign_handle_live(const TrackKey& track, uint32_t hid
     if (!topology_.validate_token(tok).valid) return false;
     std::string err;
     bool ok1 = wire_send_tcp(wire::build_control_value_0046(
-                                 pt_node_id_, hid, gen, our_node_id_, 1u, 2u, 1u, wire_seq_.fetch_add(1)), err);
+                                 pt_node_id_, hid, gen, our_node_id_, 1u, 2u, 1u, 0u), err);
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     bool ok2 = wire_send_tcp(wire::build_control_value_0046(
-                                 pt_node_id_, hid, gen, our_node_id_, 0u, 2u, 1u, wire_seq_.fetch_add(1)), err);
+                                 pt_node_id_, hid, gen, our_node_id_, 0u, 2u, 1u, 0u), err);
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     return ok1 && ok2;
 }
@@ -1865,7 +1926,7 @@ bool EuDOFEngine::begin_fader_touch(const std::string& device_id, uint64_t gestu
     item.token.target_gen = target_gen;
     item.enqueued_mono_ms = platform_->monotonic_ms();
     item.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, target_hid, target_gen, our_node_id_, 1, 1, 1, wire_seq_.fetch_add(1));
+        pt_node_id_, target_hid, target_gen, our_node_id_, 1, 1, 1, 0u);
     send_queue_.enqueue(std::move(item));
     return true;
 }
@@ -1898,7 +1959,7 @@ bool EuDOFEngine::set_fader_norm(const std::string& device_id, uint64_t gesture_
     item.token = tok;
     item.enqueued_mono_ms = platform_->monotonic_ms();
     item.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, target_hid, target_gen, our_node_id_, idx, 0, 1, wire_seq_.fetch_add(1));
+        pt_node_id_, target_hid, target_gen, our_node_id_, idx, 0, 1, 0u);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         pending_fader_write_ms_[track] = item.enqueued_mono_ms;
@@ -1944,7 +2005,7 @@ bool EuDOFEngine::end_fader_touch(const std::string& device_id, uint64_t gesture
     item.token = dec.token;
     item.enqueued_mono_ms = platform_->monotonic_ms();
     item.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, target_hid, target_gen, our_node_id_, 0, 1, 1, wire_seq_.fetch_add(1));
+        pt_node_id_, target_hid, target_gen, our_node_id_, 0, 1, 1, 0u);
     send_queue_.enqueue(std::move(item));
     return true;
 }
@@ -1975,7 +2036,7 @@ bool EuDOFEngine::set_pan_norm(const std::string&, uint64_t gesture_id, const Tr
         item.token = tok;
         item.enqueued_mono_ms = platform_->monotonic_ms();
         item.wire_frame = wire::build_control_value_0046(
-            pt_node_id_, h.handle_id, h.handle_gen, our_node_id_, val, et, 1, wire_seq_.fetch_add(1));
+            pt_node_id_, h.handle_id, h.handle_gen, our_node_id_, val, et, 1, 0u);
         send_queue_.enqueue(std::move(item));
     };
     send_step(QueueItemKind::TouchBegin, 1, 1);
@@ -2010,7 +2071,7 @@ bool EuDOFEngine::set_pan_3d(const std::string&, uint64_t gesture_id, const Trac
             it.token.target_hid = hid;
             it.token.target_gen = gen;
             it.enqueued_mono_ms = platform_->monotonic_ms();
-            it.wire_frame = wire::build_control_value_0046(pt_node_id_, hid, gen, our_node_id_, val, et, 1, wire_seq_.fetch_add(1));
+            it.wire_frame = wire::build_control_value_0046(pt_node_id_, hid, gen, our_node_id_, val, et, 1, 0u);
             send_queue_.enqueue(std::move(it));
         };
         if (axes.pan_primary) push_frame(axes.pan_primary->handle_id, axes.pan_primary->handle_gen, 1, 1, QueueItemKind::TouchBegin);
@@ -2032,7 +2093,7 @@ bool EuDOFEngine::set_pan_3d(const std::string&, uint64_t gesture_id, const Trac
             it.token.target_gen = axes.height_z->handle_gen;
             it.enqueued_mono_ms = platform_->monotonic_ms();
             it.wire_frame = wire::build_control_value_0046(
-                pt_node_id_, axes.height_z->handle_id, axes.height_z->handle_gen, our_node_id_, val, et, 1, wire_seq_.fetch_add(1));
+                pt_node_id_, axes.height_z->handle_id, axes.height_z->handle_gen, our_node_id_, val, et, 1, 0u);
             send_queue_.enqueue(std::move(it));
         };
         push_z(1, 1, QueueItemKind::TouchBegin);
@@ -2095,7 +2156,7 @@ bool EuDOFEngine::set_track_switch(const std::string&, const TrackKey& track,
     press.enqueued_mono_ms = platform_->monotonic_ms();
     press.hold_after_ms = 25;  // Pro Tools ignores 0ms press+release bursts in the same TCP packet!
     press.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, target_hid, target_gen, our_node_id_, 1u, event_type, 1, wire_seq_.fetch_add(1));
+        pt_node_id_, target_hid, target_gen, our_node_id_, 1u, event_type, 1, 0u);
     send_queue_.enqueue(std::move(press));
 
     QueuedWriteItem rel;
@@ -2104,7 +2165,7 @@ bool EuDOFEngine::set_track_switch(const std::string&, const TrackKey& track,
     rel.token = tok;
     rel.enqueued_mono_ms = platform_->monotonic_ms();
     rel.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, target_hid, target_gen, our_node_id_, 0u, event_type, 1, wire_seq_.fetch_add(1));
+        pt_node_id_, target_hid, target_gen, our_node_id_, 0u, event_type, 1, 0u);
     send_queue_.enqueue(std::move(rel));
 
     if (dry_run_) {
@@ -2239,13 +2300,13 @@ bool EuDOFEngine::set_transport(const std::string&, const std::string& cmd, bool
     press.enqueued_mono_ms = platform_->monotonic_ms();
     press.hold_after_ms = 30;  // Momentary hold so Pro Tools reliably fires Transport Play/Stop/Record!
     press.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, h.handle_id, h.handle_gen, our_node_id_, 1u, 0, 1, wire_seq_.fetch_add(1));
+        pt_node_id_, h.handle_id, h.handle_gen, our_node_id_, 1u, 0, 1, 0u);
     send_queue_.enqueue(std::move(press));
 
     QueuedWriteItem rel = press;
     rel.hold_after_ms = 0;
     rel.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, h.handle_id, h.handle_gen, our_node_id_, 0u, 0, 1, wire_seq_.fetch_add(1));
+        pt_node_id_, h.handle_id, h.handle_gen, our_node_id_, 0u, 0, 1, 0u);
     send_queue_.enqueue(std::move(rel));
     return true;
 }
@@ -2264,7 +2325,7 @@ void EuDOFEngine::enqueue_touch_releases(const std::vector<TouchReleaseDecision>
         item.token.target_gen = target_gen;
         item.enqueued_mono_ms = platform_->monotonic_ms();
         item.wire_frame = wire::build_control_value_0046(
-            pt_node_id_, target_hid, target_gen, our_node_id_, 0, 1, 1, wire_seq_.fetch_add(1));
+            pt_node_id_, target_hid, target_gen, our_node_id_, 0, 1, 1, 0u);
         send_queue_.enqueue(std::move(item));
     }
 }
@@ -2383,6 +2444,18 @@ bool EuDOFEngine::wire_send_tcp(const std::vector<uint8_t>& frame, std::string& 
     if (tcp_fd_ < 0) {
         err_out = "tcp_not_connected";
         return false;
+    }
+    // Stamp strictly monotonic 0x0046 sequence number RIGHT HERE under tcp_send_mu_ so queue coalescing
+    // and multi-threaded callers can NEVER produce sequence number gaps or out-of-order frames!
+    if (wire::is_control_value_0046_frame(frame.data(), frame.size())) {
+        uint8_t stamped[136];
+        std::memcpy(stamped, frame.data(), 136);
+        wire::patch_control_value_0046_seq(stamped, 136, wire_seq_.fetch_add(1));
+        if (!send_all_fd(tcp_fd_, stamped, 136)) {
+            err_out = "tcp_send_failed";
+            return false;
+        }
+        return true;
     }
     if (!send_all_fd(tcp_fd_, frame.data(), frame.size())) {
         err_out = "tcp_send_failed";

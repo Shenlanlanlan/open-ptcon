@@ -149,6 +149,7 @@ private:
     std::vector<std::string> apply_link_s1_layout_locked(int32_t s1_leftmost_idx);
     std::vector<std::string> sync_follow_selected_devices_locked(uint32_t target_track_idx);
     int32_t last_s1_leftmost_idx_{0};
+    uint64_t last_seen_conn_epoch_{0};
     std::optional<core::TrackKey> resolve_target_locked(DeviceSlot& dev, const BridgeAction& action);
 
     core::ICoreEngine& engine_;

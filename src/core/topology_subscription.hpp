@@ -147,6 +147,7 @@ public:
     void update_track_live_switch(const TrackKey& key, const std::string& sw_name, bool on);
     void update_track_live_auto_mode(const TrackKey& key, const std::string& mode_label);
     std::optional<TrackKey> update_track_live_color(uint32_t track_hid, const std::string& color_hex);
+    std::vector<PersistentStripSlot> active_slots_snapshot() const;
     size_t active_slot_count() const;
     size_t quarantined_slot_count() const;
     size_t active_touch_count() const;

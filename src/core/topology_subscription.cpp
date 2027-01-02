@@ -620,6 +620,16 @@ size_t TopologyAndSubscriptionManager::active_slot_count() const {
     return active_by_track_.size();
 }
 
+std::vector<PersistentStripSlot> TopologyAndSubscriptionManager::active_slots_snapshot() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<PersistentStripSlot> out;
+    out.reserve(active_by_track_.size());
+    for (const auto& [_, slot] : active_by_track_) {
+        out.push_back(slot);
+    }
+    return out;
+}
+
 size_t TopologyAndSubscriptionManager::quarantined_slot_count() const {
     std::lock_guard<std::mutex> lk(mu_);
     return quarantined_by_slot_.size();

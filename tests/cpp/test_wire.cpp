@@ -171,5 +171,32 @@ int main() {
         EXPECT_EQ(lists[0][2], "Reverb");
     }
 
+    // 9. Strictly monotonic 0x0046 sequence stamping helper (must patch ONLY build_control_value_0046!)
+    {
+        auto cv = build_control_value_0046(0x11223344u, 100u, 1u, 0x77AA1234u, 512u, 0u, 1u, 0u);
+        EXPECT_EQ(cv.size(), 136u);
+        EXPECT_TRUE(is_control_value_0046_frame(cv.data(), cv.size()));
+        EXPECT_TRUE(patch_control_value_0046_seq(cv.data(), cv.size(), 180849u));
+        EXPECT_EQ(read_u32_be(cv.data() + 92), 180849u);
+
+        auto cv_rel = build_control_value_0046(0x11223344u, 100u, 1u, 0x77AA1234u, 1u, 0u, 2u, 0u);
+        EXPECT_TRUE(patch_control_value_0046_seq(cv_rel.data(), cv_rel.size(), 42u));
+        EXPECT_EQ(read_u32_be(cv_rel.data() + 92), 42u);
+
+        // Must NOT touch build_surface_attr_0046, build_activate_subblock_0046, or keepalive 0x0018!
+        auto sa = build_surface_attr_0046(0x11223344u, 100u, 1u, 0x77AA1234u, 10u, 0x0Bu, 1u);
+        EXPECT_TRUE(!is_control_value_0046_frame(sa.data(), sa.size()));
+        EXPECT_TRUE(!patch_control_value_0046_seq(sa.data(), sa.size(), 999u));
+        EXPECT_EQ(read_u32_be(sa.data() + 92), 1u);
+
+        auto sb = build_activate_subblock_0046(0x11223344u, 100u, 1u, 0x77AA1234u, 200u, 7u);
+        EXPECT_TRUE(!is_control_value_0046_frame(sb.data(), sb.size()));
+        EXPECT_TRUE(!patch_control_value_0046_seq(sb.data(), sb.size(), 999u));
+        EXPECT_EQ(read_u32_be(sb.data() + 92), 1u);
+
+        auto ka = build_keepalive_0018(0x77AA1234u);
+        EXPECT_TRUE(!is_control_value_0046_frame(ka.data(), ka.size()));
+    }
+
     return opendof::test::report_and_exit("test_wire");
 }

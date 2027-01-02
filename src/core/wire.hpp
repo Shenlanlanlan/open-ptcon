@@ -122,6 +122,10 @@ std::vector<uint8_t> build_attach_000b(const std::string& svc_name, const std::s
 std::vector<uint8_t> build_control_value_0046(uint32_t pt_node_id, uint32_t pt_hid, uint32_t pt_gen,
                                               uint32_t our_node_id, uint32_t value,
                                               uint32_t event_type, uint32_t component, uint32_t seq);
+// Returns true iff frame is a build_control_value_0046 packet (136 bytes, w4 in {1,2}, w10=w14=w15=0).
+bool is_control_value_0046_frame(const uint8_t* frame, size_t len);
+// Stamps big-endian w[18] (bytes 92..95) in-place right before TCP send so coalescing/concurrency never gaps seq.
+bool patch_control_value_0046_seq(uint8_t* frame, size_t len, uint32_t seq);
 std::vector<uint8_t> build_surface_attr_0046(uint32_t pt_node_id, uint32_t pt_hid, uint32_t pt_gen,
                                              uint32_t our_node_id, uint32_t local_id,
                                              uint32_t attr_id, uint32_t value);

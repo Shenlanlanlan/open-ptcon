@@ -119,7 +119,7 @@ AutoModeResult EuDOFEngine::set_automation_mode(const TrackKey& track, const std
     std::string err;
     if (!wire_send_tcp(wire::build_control_value_0046(
                            pt_node_id_, ctrl->handle_id, ctrl->handle_gen,
-                           our_node_id_, static_cast<uint32_t>(mode_idx), 0u, 1u, wire_seq_.fetch_add(1)), err)) {
+                           our_node_id_, static_cast<uint32_t>(mode_idx), 0u, 1u, 0u), err)) {
         res.status = "wire_send_failed";
         return res;
     }
@@ -232,7 +232,7 @@ std::vector<PluginParamInfo> EuDOFEngine::get_pan_params(const TrackKey& track) 
     {
         std::string aerr;
         wire_send_tcp(wire::build_activate_subblock_0046(
-                          pt_node_id_, rh_pan->first, rh_pan->second, our_node_id_, slot_base, wire_seq_.fetch_add(1)), aerr);
+                          pt_node_id_, rh_pan->first, rh_pan->second, our_node_id_, slot_base, subblock_seq_.fetch_add(1)), aerr);
     }
     {
         std::lock_guard<std::mutex> plk(pan_watch_mu_);
@@ -403,7 +403,7 @@ bool EuDOFEngine::set_pan_2d_touch(const TrackKey& track, bool touch_on, const s
         it.enqueued_mono_ms = platform_->monotonic_ms();
         it.wire_frame = wire::build_control_value_0046(
             pt_node_id_, hid, gen, our_node_id_,
-            touch_on ? 1u : 0u, 1u, 1u, wire_seq_.fetch_add(1));
+            touch_on ? 1u : 0u, 1u, 1u, 0u);
         send_queue_.enqueue(std::move(it));
     };
 
@@ -546,7 +546,7 @@ bool EuDOFEngine::set_pan_2d_xy(const TrackKey& track, int32_t x_0_100, int32_t 
             it.enqueued_mono_ms = platform_->monotonic_ms();
             it.wire_frame = wire::build_control_value_0046(
                 pt_node_id_, p->handle_id, p->handle_gen, our_node_id_,
-                val, 0u, 1u, wire_seq_.fetch_add(1));
+                val, 0u, 1u, 0u);
             send_queue_.enqueue(std::move(it));
         };
         enqueue_axis(px, x_raw, "panx:" + track.guid + ":" + ch);
@@ -573,7 +573,7 @@ bool EuDOFEngine::set_pan_2d_xy(const TrackKey& track, int32_t x_0_100, int32_t 
         it.enqueued_mono_ms = platform_->monotonic_ms();
         it.wire_frame = wire::build_control_value_0046(
             pt_node_id_, p2d->handle_id, p2d->handle_gen, our_node_id_,
-            enc, 0u, 1u, wire_seq_.fetch_add(1));
+            enc, 0u, 1u, 0u);
         send_queue_.enqueue(std::move(it));
     } else {
         auto axes = resolve_pan_axes_live(track);
@@ -588,7 +588,7 @@ bool EuDOFEngine::set_pan_2d_xy(const TrackKey& track, int32_t x_0_100, int32_t 
             it.enqueued_mono_ms = platform_->monotonic_ms();
             it.wire_frame = wire::build_control_value_0046(
                 pt_node_id_, axes.pan_primary->handle_id, axes.pan_primary->handle_gen, our_node_id_,
-                cx * 2u, 0u, 1u, wire_seq_.fetch_add(1));
+                cx * 2u, 0u, 1u, 0u);
             send_queue_.enqueue(std::move(it));
         } else {
             if (auto_touch) set_pan_2d_touch(track, false, channel);
@@ -634,7 +634,7 @@ bool EuDOFEngine::set_pan_param_touch(const TrackKey& track, const std::string& 
     it.enqueued_mono_ms = platform_->monotonic_ms();
     it.wire_frame = wire::build_control_value_0046(
         pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_,
-        touch_on ? 1u : 0u, 1u, 1u, wire_seq_.fetch_add(1));
+        touch_on ? 1u : 0u, 1u, 1u, 0u);
     send_queue_.enqueue(std::move(it));
     return true;
 }
@@ -773,7 +773,7 @@ PluginActionResult EuDOFEngine::set_pan_param_value(const TrackKey& track, const
         ton.enqueued_mono_ms = platform_->monotonic_ms();
         ton.hold_after_ms = 15;
         ton.wire_frame = wire::build_control_value_0046(
-            pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 1u, 1u, 1u, wire_seq_.fetch_add(1));
+            pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 1u, 1u, 1u, 0u);
         send_queue_.enqueue(std::move(ton));
     }
 
@@ -785,7 +785,7 @@ PluginActionResult EuDOFEngine::set_pan_param_value(const TrackKey& track, const
     val_it.enqueued_mono_ms = platform_->monotonic_ms();
     val_it.hold_after_ms = auto_touch ? 25 : 0;
     val_it.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, clamped, 0u, 1u, wire_seq_.fetch_add(1));
+        pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, clamped, 0u, 1u, 0u);
     send_queue_.enqueue(std::move(val_it));
 
     if (auto_touch) {
@@ -795,7 +795,7 @@ PluginActionResult EuDOFEngine::set_pan_param_value(const TrackKey& track, const
         toff.token = tok;
         toff.enqueued_mono_ms = platform_->monotonic_ms();
         toff.wire_frame = wire::build_control_value_0046(
-            pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 0u, 1u, 1u, wire_seq_.fetch_add(1));
+            pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 0u, 1u, 1u, 0u);
         send_queue_.enqueue(std::move(toff));
     }
 

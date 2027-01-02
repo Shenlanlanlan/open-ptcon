@@ -622,10 +622,18 @@ void SurfaceBridge::send_full_snapshot(const std::string& device_id) {
 void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
     if (ev.kind == core::HostFeedbackEvent::Kind::TracksUpdated) {
         auto trks = engine_.tracks();
+        const uint64_t cur_epoch = engine_.identity().conn_epoch;
         std::vector<std::string> dev_ids;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            const bool epoch_rotated = (cur_epoch != 0 && cur_epoch != last_seen_conn_epoch_);
+            if (cur_epoch != 0) last_seen_conn_epoch_ = cur_epoch;
             for (auto& [dev_id, dev] : devices_) {
+                // On reconnect / conn_epoch rotation, upstream strip & EUBM meter subscriptions were cleared
+                // even if TrackKeys are identical -> clear cached current_strip_tracks so all strips re-acquire!
+                if (epoch_rotated) {
+                    dev.current_strip_tracks.clear();
+                }
                 sync_device_upstream_subscriptions_locked(dev);
                 dev.cfg.device_view_rev += 1;
                 dev_ids.push_back(dev_id);
@@ -802,6 +810,10 @@ void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
 
     for (auto& [dev_id, dev] : devices_) {
         if (ev.kind == core::HostFeedbackEvent::Kind::HostStateChanged) {
+            if (ev.host_state != core::HostState::Ready) {
+                // Upstream connection / session unloaded -> force fresh strip & meter re-acquire on next READY!
+                dev.current_strip_tracks.clear();
+            }
             BridgeAction a;
             a.device_id = dev_id;
             a.source = ActionSource::HostFeedback;

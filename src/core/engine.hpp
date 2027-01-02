@@ -303,7 +303,7 @@ private:
     bool wire_send_tcp(const std::vector<uint8_t>& frame, std::string& err_out);
     std::optional<wire::DofFrame> rpc_call(const std::vector<uint8_t>& req_frame,
                                            uint32_t expect_iface, uint16_t expect_meth,
-                                           int timeout_ms = 5000);
+                                           int timeout_ms = 5000, bool taint_on_timeout = true);
     bool connect_and_attach_live();
     void teardown_live_connection();
     void supervisor_loop();
@@ -349,6 +349,7 @@ private:
     uint32_t pt_node_id_{0};
     uint16_t pt_port_{0};
     std::atomic<uint32_t> wire_seq_{1};
+    std::atomic<uint32_t> subblock_seq_{1};
 
     SlotAllocator allocator_;
     MetricsCollector metrics_;

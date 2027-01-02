@@ -160,6 +160,16 @@ size_t OrderedSendQueue::queued_count() const {
     return queue_.size();
 }
 
+size_t OrderedSendQueue::in_flight_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return in_flight_.size();
+}
+
+size_t OrderedSendQueue::tx_history_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return tx_sent_steps_.size();
+}
+
 void OrderedSendQueue::worker_loop() {
     std::unique_lock<std::mutex> lk(mu_);
     while (running_) {
@@ -193,14 +203,31 @@ bool OrderedSendQueue::process_one_locked(std::unique_lock<std::mutex>& lk) {
     }
 
     // Mark IN_FLIGHT_WIRE before releasing lock to perform blocking network send (never hold state lock over I/O!).
+    constexpr size_t kMaxTrackedInFlight = 512;
+    constexpr size_t kMaxTrackedTx = 512;
     uint64_t wid = item.write_id;
     uint64_t txid = item.transaction_id;
-    auto wire_frame = item.wire_frame;
+    uint32_t step_index = item.step_index;
+    uint32_t total_steps = item.total_steps;
+    auto wire_frame = std::move(item.wire_frame);
     int hold_ms = item.hold_after_ms;
     auto cb = item.on_state;
-    in_flight_[wid] = item;
-    if (txid != 0) {
+    // Only retain in_flight_ entries when caller tracks lifecycle via on_state (prevents unbounded RSS growth
+    // under 100k+ fire-and-forget fader/pan/switch frames!). Also cap tracked entries as a hard memory guard.
+    if (cb) {
+        if (in_flight_.size() >= kMaxTrackedInFlight) {
+            in_flight_.erase(in_flight_.begin());
+        }
+        in_flight_[wid] = item;  // wire_frame was already moved out -> minimal footprint
+    }
+    if (txid != 0 && total_steps > 1) {
+        if (tx_sent_steps_.size() >= kMaxTrackedTx && tx_sent_steps_.count(txid) == 0) {
+            tx_sent_steps_.erase(tx_sent_steps_.begin());
+        }
         tx_sent_steps_[txid] += 1;
+        if (step_index + 1 >= total_steps) {
+            tx_sent_steps_.erase(txid);
+        }
     }
     lk.unlock();
 
@@ -216,7 +243,11 @@ bool OrderedSendQueue::process_one_locked(std::unique_lock<std::mutex>& lk) {
         }
     } else {
         // Transport failed while handing off -> OutcomeUnknown (NO blind retry of non-idempotent writes!).
-        mark_in_flight_unknown(wid, send_err.empty() ? "transport_send_failed" : send_err);
+        if (cb) {
+            mark_in_flight_unknown(wid, send_err.empty() ? "transport_send_failed" : send_err);
+        } else {
+            outcome_unknown_count_.fetch_add(1);
+        }
     }
 
     lk.lock();

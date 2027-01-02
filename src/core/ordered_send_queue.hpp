@@ -74,6 +74,8 @@ public:
     bool drain_one_for_test();
 
     size_t queued_count() const;
+    size_t in_flight_count() const;
+    size_t tx_history_count() const;
     uint64_t sent_frame_count() const { return sent_count_.load(); }
     uint64_t aborted_clean_count() const { return aborted_clean_count_.load(); }
     uint64_t aborted_partial_count() const { return aborted_partial_count_.load(); }

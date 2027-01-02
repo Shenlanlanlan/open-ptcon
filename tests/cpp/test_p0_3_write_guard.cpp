@@ -170,5 +170,52 @@ int main() {
     EXPECT_TRUE(disc_rels[0].host_reconcile_needed);
     EXPECT_EQ(topo.active_touch_count(), 0u);
 
+    // 6. 100,000-op Endurance Memory Bound Test (35-min soak regression guard):
+    // Fire-and-forget writes MUST NOT accumulate in in_flight_ or tx_sent_steps_,
+    // and tracked on_state writes MUST stay strictly capped (<= 512)!
+    {
+        topo.begin_new_connection_epoch(2, 2);
+        topo.apply_track_enumeration({tr1, tr2}, std::make_pair(11u, 1u));
+        uint64_t sink_count = 0;
+        OrderedSendQueue q_endurance(
+            [&](const OperationToken& tok) { return topo.validate_token(tok); },
+            [&](const std::vector<uint8_t>&, std::string&) {
+                sink_count++;
+                return true;
+            });
+        q_endurance.set_paused(true);
+        auto tok_end = topo.issue_token(tr1.key);
+        const auto base_frame = wire::build_control_value_0046(1, 100, 1, 0x77AA, 512, 0, 1, 0);
+
+        for (uint32_t i = 0; i < 100000; ++i) {
+            QueuedWriteItem it;
+            it.token = tok_end;
+            it.transaction_id = (i % 10 == 0) ? (1000u + i) : 0u;
+            it.step_index = 0;
+            it.total_steps = 1;
+            it.wire_frame = base_frame;
+            q_endurance.enqueue(std::move(it));
+            EXPECT_TRUE(q_endurance.drain_one_for_test());
+        }
+        EXPECT_EQ(sink_count, 100000u);
+        EXPECT_EQ(q_endurance.in_flight_count(), 0u);
+        EXPECT_EQ(q_endurance.tx_history_count(), 0u);
+
+        // Even 1,000 tracked on_state writes without host confirmation MUST stay capped <= 512!
+        for (uint32_t i = 0; i < 1000; ++i) {
+            QueuedWriteItem it;
+            it.token = tok_end;
+            it.transaction_id = 500000u + i;
+            it.step_index = 0;
+            it.total_steps = 2;
+            it.wire_frame = base_frame;
+            it.on_state = [](WriteLifecycleState, const std::string&) {};
+            q_endurance.enqueue(std::move(it));
+            EXPECT_TRUE(q_endurance.drain_one_for_test());
+        }
+        EXPECT_TRUE(q_endurance.in_flight_count() <= 512u);
+        EXPECT_TRUE(q_endurance.tx_history_count() <= 512u);
+    }
+
     return opendof::test::report_and_exit("test_p0_3_write_guard");
 }

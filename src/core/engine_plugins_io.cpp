@@ -242,11 +242,11 @@ PluginActionResult EuDOFEngine::toggle_plugin_bypass(const TrackKey& track, uint
     std::string err;
     wire_send_tcp(wire::build_control_value_0046(
                       pt_node_id_, vp->slot_handle_id, vp->slot_handle_gen,
-                      our_node_id_, 1u, 8u, 1u, wire_seq_.fetch_add(1)), err);
+                      our_node_id_, 1u, 8u, 1u, 0u), err);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     wire_send_tcp(wire::build_control_value_0046(
                       pt_node_id_, vp->slot_handle_id, vp->slot_handle_gen,
-                      our_node_id_, 0u, 8u, 1u, wire_seq_.fetch_add(1)), err);
+                      our_node_id_, 0u, 8u, 1u, 0u), err);
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
     std::optional<bool> bypassed;
@@ -659,15 +659,15 @@ RouteAssignResult EuDOFEngine::assign_io_or_send(const TrackKey& track, const st
     std::string err;
     wire_send_tcp(wire::build_control_value_0046(
                       pt_node_id_, cat->handle_id, cat->handle_gen,
-                      our_node_id_, static_cast<uint32_t>(delta), 0u, 2u, wire_seq_.fetch_add(1)), err);
+                      our_node_id_, static_cast<uint32_t>(delta), 0u, 2u, 0u), err);
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     wire_send_tcp(wire::build_control_value_0046(
                       pt_node_id_, cat->handle_id, cat->handle_gen,
-                      our_node_id_, 1u, 8u, 1u, wire_seq_.fetch_add(1)), err);
+                      our_node_id_, 1u, 8u, 1u, 0u), err);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     wire_send_tcp(wire::build_control_value_0046(
                       pt_node_id_, cat->handle_id, cat->handle_gen,
-                      our_node_id_, 0u, 8u, 1u, wire_seq_.fetch_add(1)), err);
+                      our_node_id_, 0u, 8u, 1u, 0u), err);
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
 
     if (target == "send") {
@@ -855,13 +855,13 @@ PluginActionResult EuDOFEngine::execute_command(const std::string& query) {
     press.enqueued_mono_ms = platform_->monotonic_ms();
     press.hold_after_ms = 30;
     press.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 1u, 0u, 1u, wire_seq_.fetch_add(1));
+        pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 1u, 0u, 1u, 0u);
     send_queue_.enqueue(std::move(press));
 
     QueuedWriteItem rel = press;
     rel.hold_after_ms = 0;
     rel.wire_frame = wire::build_control_value_0046(
-        pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 0u, 0u, 1u, wire_seq_.fetch_add(1));
+        pt_node_id_, hit->handle_id, hit->handle_gen, our_node_id_, 0u, 0u, 1u, 0u);
     send_queue_.enqueue(std::move(rel));
 
     res.ok = true;
