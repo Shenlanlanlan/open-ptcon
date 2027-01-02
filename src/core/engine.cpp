@@ -829,11 +829,18 @@ bool EuDOFEngine::refresh_tracks_live() {
         }
     }
 
-    // Populate initial live fader & switch LED states via cold-read 0x002F + RAII 0x0088 unbind.
-    // Wait briefly for Pro Tools to deliver the 1024-entry Volume 0x0007 Value Table BEFORE reading
-    // Track #1..#8 — otherwise Track #1..#8 could run while vol_table_guid_ is still empty!
+    // Emit initial topology + READY IMMEDIATELY (~1s even on 60+ track sessions!) so hardware LCDs,
+    // real-time meters, faders, and switches come alive right away instead of sitting blank for 10+ seconds!
     auto updated = topology_.tracks_snapshot();
     if (!updated.empty()) {
+        set_host_state(HostState::Ready);
+        std::fprintf(stderr, "[eudof-core] READY: %zu tracks loaded (syncing initial fader/LED states...)\n",
+                     updated.size());
+        HostFeedbackEvent ev0;
+        ev0.kind = HostFeedbackEvent::Kind::TracksUpdated;
+        ev0.event_mono_ms = platform_->monotonic_ms();
+        emit_feedback(ev0);
+
         bool have_vtable = false;
         {
             std::lock_guard<std::mutex> lk(tables_mu_);
@@ -865,25 +872,38 @@ bool EuDOFEngine::refresh_tracks_live() {
             }
         }
     }
-    for (auto& t : updated) {
+    for (size_t ti = 0; ti < updated.size() && running_.load() && conn_active_.load(); ++ti) {
+        auto& t = updated[ti];
         auto rb = read_fader_live_002f(t.key);
         if (rb.ok) {
             t.fader_norm = static_cast<float>(rb.index) / 1023.0f;
             t.fader_text = rb.label;
+            topology_.update_track_live_fader(t.key, t.fader_norm, t.fader_text);
         }
         if (auto solo_st = read_strip_led_live_002f(t.key, wire::PT_ROLE_SOLO); solo_st.has_value()) {
             t.solo = *solo_st;
+            topology_.update_track_live_switch(t.key, "solo", t.solo);
         }
         if (auto sel_st = read_strip_led_live_002f(t.key, wire::PT_ROLE_SELECT); sel_st.has_value()) {
             t.selected = *sel_st;
+            topology_.update_track_live_switch(t.key, "select", t.selected);
         }
         if (auto rec_st = read_strip_led_live_002f(t.key, wire::PT_ROLE_RECORD_LED); rec_st.has_value()) {
             t.rec_arm = *rec_st;
+            topology_.update_track_live_switch(t.key, "rec", t.rec_arm);
+        }
+        // Push progressive snapshot after Bank 1 (tracks 1..8) finishes so Page 1 faders/LEDs snap in immediately!
+        if (ti == 7 || (ti + 1 == updated.size() && ti < 7)) {
+            HostFeedbackEvent evp;
+            evp.kind = HostFeedbackEvent::Kind::TracksUpdated;
+            evp.event_mono_ms = platform_->monotonic_ms();
+            emit_feedback(evp);
         }
     }
     if (!updated.empty()) {
         topology_.apply_track_enumeration(updated);
         set_host_state(HostState::Ready);
+        std::fprintf(stderr, "[eudof-core] Full fader/LED sync complete (%zu tracks).\n", updated.size());
     } else {
         set_host_state(HostState::NoSession);
     }

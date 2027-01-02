@@ -359,8 +359,16 @@ def main():
 
     uf8 = VirtualUF8(args.port)
     uf8.send_handshake_query(0x14)
-    time.sleep(0.35)
+    # Wait briefly for Pro Tools tracks if daemon just started (prints status instead of sitting on blank screen!)
+    for _ in range(15):
+        time.sleep(0.2)
+        with uf8.lock:
+            if any(c.strip() for c in uf8.row0):
+                break
     uf8.render()
+    with uf8.lock:
+        if not any(c.strip() for c in uf8.row0):
+            print("[提示] 后端可能还在连 Pro Tools；稍等几秒直接按回车刷新，或检查窗口 1 是否显示 READY。")
 
     if args.auto_smoke:
         assert any(c.strip() for c in uf8.row0), f"Expected non-empty LCD track names, got {uf8.row0}"
