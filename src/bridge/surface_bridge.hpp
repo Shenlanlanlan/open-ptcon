@@ -18,7 +18,8 @@ enum class DeviceFollowMode {
     Independent,
     FollowSelected,
     LinkedBank,
-    Mirror
+    Mirror,
+    LinkS1
 };
 
 inline std::string follow_mode_name(DeviceFollowMode m) {
@@ -27,6 +28,7 @@ inline std::string follow_mode_name(DeviceFollowMode m) {
         case DeviceFollowMode::FollowSelected: return "follow";
         case DeviceFollowMode::LinkedBank: return "linked";
         case DeviceFollowMode::Mirror: return "mirror";
+        case DeviceFollowMode::LinkS1: return "link_s1";
     }
     return "independent";
 }
@@ -35,6 +37,7 @@ inline DeviceFollowMode parse_follow_mode(const std::string& s) {
     if (s == "follow" || s == "follow_selected" || s == "FollowSelected") return DeviceFollowMode::FollowSelected;
     if (s == "linked" || s == "linked_bank" || s == "LinkedBank" || s == "gang") return DeviceFollowMode::LinkedBank;
     if (s == "mirror" || s == "Mirror") return DeviceFollowMode::Mirror;
+    if (s == "link_s1" || s == "LinkS1" || s == "s1") return DeviceFollowMode::LinkS1;
     return DeviceFollowMode::Independent;
 }
 
@@ -51,6 +54,7 @@ struct DeviceViewConfig {
     std::string profile_id{"default_osc"};
     std::string transport{"osc_udp"};
     int32_t group_order{0};
+    int32_t s1_track_offset{8};         // Offset relative to Avid S1 leftmost track in LinkS1 mode (+8 = right of 1x S1, 0 = mirror S1)
 };
 
 struct DeviceConfigPatch {
@@ -58,6 +62,7 @@ struct DeviceConfigPatch {
     std::optional<DeviceFollowMode> follow_mode;
     std::optional<std::string> bank_group;
     std::optional<int32_t> group_order;
+    std::optional<int32_t> s1_track_offset;
     std::optional<uint32_t> bank_size;
     std::optional<uint32_t> bank_offset;
     std::optional<bool> bank_link_pt;
@@ -141,7 +146,9 @@ private:
 
     void sync_device_upstream_subscriptions_locked(DeviceSlot& dev, bool allow_bank_clamp = true);
     std::vector<std::string> apply_linked_group_layout_locked(const std::string& group, uint32_t base_offset);
+    std::vector<std::string> apply_link_s1_layout_locked(int32_t s1_leftmost_idx);
     std::vector<std::string> sync_follow_selected_devices_locked(uint32_t target_track_idx);
+    int32_t last_s1_leftmost_idx_{0};
     std::optional<core::TrackKey> resolve_target_locked(DeviceSlot& dev, const BridgeAction& action);
 
     core::ICoreEngine& engine_;

@@ -57,6 +57,8 @@ enum class ControlParam {
     MeterGR,
     BankPrev,
     BankNext,
+    NudgePrev,
+    NudgeNext,
     BankOffset,
     BankLinkPt,
     TransportPlay,

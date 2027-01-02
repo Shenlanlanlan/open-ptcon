@@ -554,7 +554,20 @@ void WebWsAdapter::handle_client(int fd) {
            << ",\"mc_client_running\":" << (st.mc_client_running ? "true" : "false")
            << ",\"bank_link_write_suppressed\":" << (st.bank_link_write_suppressed ? "true" : "false")
            << ",\"our_node_id\":" << st.our_node_id
-           << ",\"our_mdns_service\":\"" << json_esc(st.our_mdns_service) << "\"}";
+           << ",\"our_mdns_service\":\"" << json_esc(st.our_mdns_service) << "\""
+           << ",\"daw_leftmost_track_idx\":" << st.daw_leftmost_track_idx
+           << ",\"daw_leftmost_track_name\":\"" << json_esc(st.daw_leftmost_track_name) << "\""
+           << ",\"daw_leftmost_raw_pid\":\"" << json_esc(st.daw_leftmost_raw_pid) << "\""
+           << ",\"daw_attention_track_idx\":" << st.daw_attention_track_idx
+           << ",\"daw_attention_track_name\":\"" << json_esc(st.daw_attention_track_name) << "\""
+           << ",\"daw_focus_track_idx\":" << st.daw_focus_track_idx
+           << ",\"daw_focus_track_name\":\"" << json_esc(st.daw_focus_track_name) << "\""
+           << ",\"recent_node_callbacks\":[";
+        for (size_t i = 0; i < st.recent_node_callbacks.size(); ++i) {
+            if (i) js << ",";
+            js << "\"" << json_esc(st.recent_node_callbacks[i]) << "\"";
+        }
+        js << "]}";
         body = js.str();
     } else if (path_part == "/api/diagnostics") {
         body = engine_.diagnostics_json();
@@ -917,6 +930,7 @@ void WebWsAdapter::handle_client(int fd) {
                << ",\"follow_mode\":\"" << bridge::follow_mode_name(d.cfg.follow_mode) << "\""
                << ",\"bank_group\":\"" << json_esc(d.cfg.bank_group) << "\""
                << ",\"group_order\":" << d.cfg.group_order
+               << ",\"s1_track_offset\":" << d.cfg.s1_track_offset
                << ",\"bank_link_pt\":" << (d.cfg.bank_link_pt ? "true" : "false")
                << ",\"meter_min_interval_ms\":" << d.cfg.meter_min_interval_ms
                << ",\"dropped_backpressure\":" << d.dropped_backpressure
@@ -948,6 +962,9 @@ void WebWsAdapter::handle_client(int fd) {
             }
             if (const auto* v = pr.value.get("group_order"); v && v->is_number()) {
                 patch.group_order = static_cast<int32_t>(v->as_int());
+            }
+            if (const auto* v = pr.value.get("s1_track_offset"); v && v->is_number()) {
+                patch.s1_track_offset = static_cast<int32_t>(v->as_int());
             }
             if (const auto* v = pr.value.get("bank_size"); v && v->is_number()) {
                 patch.bank_size = static_cast<uint32_t>(std::clamp<int64_t>(v->as_int(), 1, 64));

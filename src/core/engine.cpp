@@ -227,34 +227,84 @@ void EuDOFEngine::supervisor_loop() {
             continue;
         }
 
-        // Poll Pro Tools DAW Click Focus (Node attr 0x7F) every ~250ms for Bank Link PT (PT -> Console)!
+        // Poll Pro Tools DAW Click Focus (0x7F), Leftmost Bank (0x71), and Attention Track (0x4D) every ~200ms!
         static int64_t next_focus_poll_ms = 0;
         if (host_state() == HostState::Ready && now_ms >= next_focus_poll_ms) {
-            next_focus_poll_ms = now_ms + 250;
+            next_focus_poll_ms = now_ms + 200;
+            auto match_track_by_pid = [&](const std::string& raw_pid) -> std::optional<TrackSnapshot> {
+                if (raw_pid.empty()) return std::nullopt;
+                std::string low_pid = raw_pid;
+                std::transform(low_pid.begin(), low_pid.end(), low_pid.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                for (const auto& t : topology_.tracks_snapshot()) {
+                    if (t.key.guid.empty()) continue;
+                    std::string low_g = t.key.guid;
+                    std::transform(low_g.begin(), low_g.end(), low_g.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (low_pid.find(low_g) != std::string::npos) return t;
+                }
+                return std::nullopt;
+            };
+
+            // 1) 0x7F: DAW Click Focus
             auto rf = rpc_call(wire::build_get_node_str_attr_0001(wire::ATTR_NODE_DAW_CLICK_FOCUS),
-                               wire::IFACE_ATTR, 0x0001, 1500);
+                               wire::IFACE_ATTR, 0x0001, 1200);
             if (rf.has_value()) {
                 std::string raw_pid = wire::parse_utf16be_len_prefixed_reply(rf->payload);
                 if (!raw_pid.empty() && raw_pid != last_daw_focus_pid_) {
                     last_daw_focus_pid_ = raw_pid;
-                    std::string low_pid = raw_pid;
-                    std::transform(low_pid.begin(), low_pid.end(), low_pid.begin(),
-                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    for (const auto& t : topology_.tracks_snapshot()) {
-                        if (t.key.guid.empty()) continue;
-                        std::string low_g = t.key.guid;
-                        std::transform(low_g.begin(), low_g.end(), low_g.begin(),
-                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                        if (low_pid.find(low_g) != std::string::npos) {
-                            HostFeedbackEvent ev;
-                            ev.kind = HostFeedbackEvent::Kind::DawFocusChanged;
-                            ev.track = t.key;
-                            ev.track_index = t.index;
-                            ev.display_text = t.name;
-                            ev.event_mono_ms = now_ms;
-                            emit_feedback(ev);
-                            break;
+                    if (auto t = match_track_by_pid(raw_pid); t.has_value()) {
+                        {
+                            std::lock_guard<std::mutex> lk(state_mu_);
+                            last_daw_focus_idx_ = static_cast<int32_t>(t->index);
+                            last_daw_focus_name_ = t->name;
                         }
+                        HostFeedbackEvent ev;
+                        ev.kind = HostFeedbackEvent::Kind::DawFocusChanged;
+                        ev.track = t->key;
+                        ev.track_index = t->index;
+                        ev.display_text = t->name;
+                        ev.event_mono_ms = now_ms;
+                        emit_feedback(ev);
+                    }
+                }
+            }
+
+            // 2) 0x71: DAW Leftmost Bank Track (reflects Mix Window / Avid S1 bank & nudge position!)
+            auto rl = rpc_call(wire::build_get_node_str_attr_0001(wire::ATTR_NODE_LEFTMOST_BANK),
+                               wire::IFACE_ATTR, 0x0001, 1200);
+            if (rl.has_value()) {
+                std::string raw_pid = wire::parse_utf16be_len_prefixed_reply(rl->payload);
+                if (!raw_pid.empty() && raw_pid != last_daw_leftmost_pid_) {
+                    last_daw_leftmost_pid_ = raw_pid;
+                    if (auto t = match_track_by_pid(raw_pid); t.has_value()) {
+                        {
+                            std::lock_guard<std::mutex> lk(state_mu_);
+                            last_daw_leftmost_idx_ = static_cast<int32_t>(t->index);
+                            last_daw_leftmost_name_ = t->name;
+                        }
+                        HostFeedbackEvent ev;
+                        ev.kind = HostFeedbackEvent::Kind::DawLeftmostBankChanged;
+                        ev.track = t->key;
+                        ev.track_index = t->index;
+                        ev.display_text = t->name;
+                        ev.event_mono_ms = now_ms;
+                        emit_feedback(ev);
+                    }
+                }
+            }
+
+            // 3) 0x4D: Attention Track (diagnostic & S1 attention tracking)
+            auto ra = rpc_call(wire::build_get_node_str_attr_0001(wire::ATTR_NODE_ATTENTION_TRACK),
+                               wire::IFACE_ATTR, 0x0001, 1200);
+            if (ra.has_value()) {
+                std::string raw_pid = wire::parse_utf16be_len_prefixed_reply(ra->payload);
+                if (!raw_pid.empty() && raw_pid != last_daw_attention_pid_) {
+                    last_daw_attention_pid_ = raw_pid;
+                    if (auto t = match_track_by_pid(raw_pid); t.has_value()) {
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        last_daw_attention_idx_ = static_cast<int32_t>(t->index);
+                        last_daw_attention_name_ = t->name;
                     }
                 }
             }
@@ -1142,6 +1192,15 @@ void EuDOFEngine::handle_inbound_callback_frame(
         auto delta = wire::parse_meter_map_008d(frame.payload);
         meter_engine_.apply_008d_delta(delta, platform_->monotonic_ms());
         return;
+    }
+
+    // 6. Lightweight diagnostic capture of non-fader/non-TSIL node/session callbacks (e.g. when S1 banks/nudges)
+    if (frame.iface != wire::IFACE_ENGINE || (frame.meth != 0x0046 && frame.meth != 0x0000 && frame.meth != 0x008D)) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "if=0x%08X m=0x%04X len=%zu", frame.iface, frame.meth, frame.payload.size());
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (recent_node_callbacks_.size() >= 16) recent_node_callbacks_.erase(recent_node_callbacks_.begin());
+        recent_node_callbacks_.emplace_back(buf);
     }
 }
 
@@ -3480,7 +3539,7 @@ platform::EuconPeerStatus EuDOFEngine::probe_peers_cached() const {
 
 bool EuDOFEngine::should_suppress_bank_link_write() const {
     const auto mode = coexistence_mode_.load();
-    if (mode == CoexistenceMode::Standalone) return false;
+    if (mode == CoexistenceMode::Standalone || mode == CoexistenceMode::CoexistLinkS1) return false;
     if (mode == CoexistenceMode::CoexistPassive) return true;
     return probe_peers_cached().eucontrol_running;
 }
@@ -3497,6 +3556,14 @@ CoexistenceStatus EuDOFEngine::coexistence_status() const {
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         st.our_mdns_service = our_mdns_service_;
+        st.daw_leftmost_track_idx = last_daw_leftmost_idx_;
+        st.daw_leftmost_track_name = last_daw_leftmost_name_;
+        st.daw_leftmost_raw_pid = last_daw_leftmost_pid_;
+        st.daw_attention_track_idx = last_daw_attention_idx_;
+        st.daw_attention_track_name = last_daw_attention_name_;
+        st.daw_focus_track_idx = last_daw_focus_idx_;
+        st.daw_focus_track_name = last_daw_focus_name_;
+        st.recent_node_callbacks = recent_node_callbacks_;
     }
     return st;
 }

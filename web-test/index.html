@@ -28,9 +28,11 @@
   <span class="badge" id="selfMode" style="color:#fcd34d">模式: -</span>
   <span class="badge" id="st">CONNECTING</span>
   <span class="badge" id="diag">diag: -</span>
-  <button onclick="sendOsc('/bank/prev',[1])">◀ Bank Prev</button>
+  <button onclick="sendOsc('/bank/prev',[1])">◀ Bank -8</button>
+  <button onclick="sendOsc('/bank/nudge_prev',[1])">‹ Nudge -1</button>
   <span id="boff">Offset: 0</span>
-  <button onclick="sendOsc('/bank/next',[1])">Bank Next ▶</button>
+  <button onclick="sendOsc('/bank/nudge_next',[1])">Nudge +1 ›</button>
+  <button onclick="sendOsc('/bank/next',[1])">Bank +8 ▶</button>
   <button id="blink" class="on-sel" onclick="toggleBankLink()">Bank Link PT: ON</button>
   <button onclick="sendOsc('/sync',[1])">刷新 /sync</button>
   <button onclick="openSecondConsole()" style="background:#1e3a5f;border-color:#38bdf8">+ 新开虚拟控台</button>
@@ -146,7 +148,7 @@ function applyOsc(addr, args) {
   if (addr === '/bridge/self' && args.length >= 4) {
     const parts = String(args[0]).split('|');
     const devId = parts[0] || `web:${consoleId}`;
-    const modeMap = { independent: '独立', linked: '连体并机', mirror: '镜像同页', follow: '跟随选中' };
+    const modeMap = { independent: '独立', linked: '连体并机', mirror: '镜像同页', follow: '跟随选中', link_s1: '与S1联机' };
     const modeLbl = modeMap[parts[1]] || parts[1] || '独立';
     const grp = parts[2] || 'main';
     const prof = parts[3] || 'default_osc';

@@ -88,6 +88,7 @@ void SurfaceBridge::register_device(const DeviceViewConfig& cfg, DeviceSendFn se
             slot.cfg.follow_mode = saved.follow_mode;
             slot.cfg.bank_group = saved.bank_group;
             slot.cfg.group_order = saved.group_order;
+            slot.cfg.s1_track_offset = saved.s1_track_offset;
             slot.cfg.bank_size = saved.bank_size;
             slot.cfg.bank_offset = saved.bank_offset;
             slot.cfg.bank_link_pt = saved.bank_link_pt;
@@ -98,6 +99,8 @@ void SurfaceBridge::register_device(const DeviceViewConfig& cfg, DeviceSendFn se
         slot.send_fn = std::move(send_fn);
         if (slot.cfg.follow_mode == DeviceFollowMode::LinkedBank) {
             to_snapshot = apply_linked_group_layout_locked(slot.cfg.bank_group, slot.cfg.bank_offset);
+        } else if (slot.cfg.follow_mode == DeviceFollowMode::LinkS1) {
+            to_snapshot = apply_link_s1_layout_locked(last_s1_leftmost_idx_);
         } else {
             sync_device_upstream_subscriptions_locked(slot);
             to_snapshot.push_back(cfg.device_id);
@@ -169,9 +172,29 @@ void SurfaceBridge::sync_device_upstream_subscriptions_locked(DeviceSlot& dev, b
     }
     dev.current_strip_tracks.assign(desired_set.begin(), desired_set.end());
 
-    if (dev.cfg.bank_link_pt && dev.cfg.follow_mode != DeviceFollowMode::LinkedBank && !desired.empty()) {
+    if (dev.cfg.bank_link_pt && dev.cfg.follow_mode != DeviceFollowMode::LinkedBank &&
+        dev.cfg.follow_mode != DeviceFollowMode::LinkS1 && !desired.empty()) {
         engine_.notify_bank_leftmost(desired.front(), dev.cfg.bank_size);
     }
+}
+
+std::vector<std::string> SurfaceBridge::apply_link_s1_layout_locked(int32_t s1_leftmost_idx) {
+    last_s1_leftmost_idx_ = std::max(0, s1_leftmost_idx);
+    auto tracks = engine_.tracks();
+    const int32_t total = static_cast<int32_t>(tracks.size());
+    std::vector<std::string> affected;
+    for (auto& [dev_id, dev] : devices_) {
+        if (dev.cfg.follow_mode != DeviceFollowMode::LinkS1) continue;
+        if (!dev.gesture_locked_tracks.empty()) continue;
+        int32_t desired = last_s1_leftmost_idx_ + dev.cfg.s1_track_offset;
+        if (desired < 0) desired = 0;
+        if (total > 0 && desired >= total) desired = total - 1;
+        dev.cfg.bank_offset = static_cast<uint32_t>(desired);
+        dev.cfg.device_view_rev += 1;
+        sync_device_upstream_subscriptions_locked(dev, false);
+        affected.push_back(dev_id);
+    }
+    return affected;
 }
 
 std::vector<std::string> SurfaceBridge::apply_linked_group_layout_locked(const std::string& group, uint32_t base_offset) {
@@ -280,6 +303,7 @@ bool SurfaceBridge::handle_device_action(const BridgeAction& action) {
     }
 
     if (action.param == ControlParam::BankPrev || action.param == ControlParam::BankNext ||
+        action.param == ControlParam::NudgePrev || action.param == ControlParam::NudgeNext ||
         action.param == ControlParam::BankOffset) {
         std::vector<std::string> affected;
         {
@@ -287,10 +311,36 @@ bool SurfaceBridge::handle_device_action(const BridgeAction& action) {
             auto it = devices_.find(action.device_id);
             if (it == devices_.end()) return false;
             auto& dev = it->second;
-            const uint32_t total = static_cast<uint32_t>(engine_.tracks().size());
+            auto tracks = engine_.tracks();
+            const uint32_t total = static_cast<uint32_t>(tracks.size());
 
-            if (dev.cfg.follow_mode == DeviceFollowMode::LinkedBank && !dev.cfg.bank_group.empty()) {
-                // LinkedBank (连体并机): compute combined width & group anchor offset
+            auto compute_next_offset = [&](uint32_t cur, uint32_t bank_step) -> uint32_t {
+                if (action.param == ControlParam::BankPrev) {
+                    return (cur >= bank_step) ? (cur - bank_step) : 0;
+                }
+                if (action.param == ControlParam::BankNext) {
+                    return (cur + bank_step < total) ? (cur + bank_step) : cur;
+                }
+                if (action.param == ControlParam::NudgePrev) {
+                    return (cur > 0) ? (cur - 1) : 0;
+                }
+                if (action.param == ControlParam::NudgeNext) {
+                    return (cur + 1 < total) ? (cur + 1) : cur;
+                }
+                return std::min<uint32_t>(static_cast<uint32_t>(std::max(0, action.int_val)),
+                                          total > 0 ? total - 1 : 0);
+            };
+
+            if (dev.cfg.follow_mode == DeviceFollowMode::LinkS1) {
+                uint32_t step = std::max<uint32_t>(1, dev.cfg.bank_size);
+                uint32_t next_s1 = compute_next_offset(static_cast<uint32_t>(std::max(0, last_s1_leftmost_idx_)), step);
+                affected = apply_link_s1_layout_locked(static_cast<int32_t>(next_s1));
+                if (next_s1 < total) {
+                    // Only sends 0x71 if coexistence_mode is CoexistLinkS1 or Standalone!
+                    engine_.notify_bank_leftmost(tracks[next_s1].key, dev.cfg.bank_size);
+                }
+            } else if (dev.cfg.follow_mode == DeviceFollowMode::LinkedBank && !dev.cfg.bank_group.empty()) {
+                // LinkedBank (连体并机): Bank shifts by combined group width; Nudge shifts by 1 track!
                 uint32_t base_offset = dev.cfg.bank_offset;
                 uint32_t group_width = 0;
                 bool first = true;
@@ -303,28 +353,11 @@ bool SurfaceBridge::handle_device_action(const BridgeAction& action) {
                         group_width += std::max<uint32_t>(1, m.cfg.bank_size);
                     }
                 }
-                const uint32_t step = std::max<uint32_t>(1, group_width);
-                if (action.param == ControlParam::BankPrev) {
-                    base_offset = (base_offset >= step) ? (base_offset - step) : 0;
-                } else if (action.param == ControlParam::BankNext) {
-                    if (base_offset + step < total) base_offset += step;
-                } else {
-                    base_offset = std::min<uint32_t>(static_cast<uint32_t>(std::max(0, action.int_val)),
-                                                     total > 0 ? total - 1 : 0);
-                }
+                base_offset = compute_next_offset(base_offset, std::max<uint32_t>(1, group_width));
                 affected = apply_linked_group_layout_locked(dev.cfg.bank_group, base_offset);
             } else if (dev.cfg.follow_mode == DeviceFollowMode::Mirror && !dev.cfg.bank_group.empty()) {
-                // Mirror (镜像同页): all members in group share the exact same bank_offset
                 const uint32_t step = std::max<uint32_t>(1, dev.cfg.bank_size);
-                uint32_t next_off = dev.cfg.bank_offset;
-                if (action.param == ControlParam::BankPrev) {
-                    next_off = (next_off >= step) ? (next_off - step) : 0;
-                } else if (action.param == ControlParam::BankNext) {
-                    if (next_off + step < total) next_off += step;
-                } else {
-                    next_off = std::min<uint32_t>(static_cast<uint32_t>(std::max(0, action.int_val)),
-                                                  total > 0 ? total - 1 : 0);
-                }
+                uint32_t next_off = compute_next_offset(dev.cfg.bank_offset, step);
                 for (auto& [mid, m] : devices_) {
                     if (m.cfg.follow_mode == DeviceFollowMode::Mirror && m.cfg.bank_group == dev.cfg.bank_group) {
                         m.cfg.bank_offset = next_off;
@@ -335,20 +368,14 @@ bool SurfaceBridge::handle_device_action(const BridgeAction& action) {
                 }
             } else {
                 const uint32_t step = std::max<uint32_t>(1, dev.cfg.bank_size);
-                if (action.param == ControlParam::BankPrev) {
-                    dev.cfg.bank_offset = (dev.cfg.bank_offset >= step) ? (dev.cfg.bank_offset - step) : 0;
-                } else if (action.param == ControlParam::BankNext) {
-                    if (dev.cfg.bank_offset + step < total) dev.cfg.bank_offset += step;
-                } else {
-                    dev.cfg.bank_offset = std::min<uint32_t>(static_cast<uint32_t>(std::max(0, action.int_val)),
-                                                             total > 0 ? total - 1 : 0);
-                }
+                dev.cfg.bank_offset = compute_next_offset(dev.cfg.bank_offset, step);
                 dev.cfg.device_view_rev += 1;
                 sync_device_upstream_subscriptions_locked(dev);
                 affected.push_back(action.device_id);
             }
         }
         for (const auto& id : affected) send_full_snapshot(id);
+        notify_devices_changed(device_count());
         return true;
     }
 
@@ -585,6 +612,17 @@ void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
         gtu.int_val = static_cast<int32_t>(trks.size());
         gtu.timestamp_ms = ev.event_mono_ms;
         emit_global_event(gtu);
+        return;
+    }
+
+    if (ev.kind == core::HostFeedbackEvent::Kind::DawLeftmostBankChanged) {
+        std::vector<std::string> moved_devs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            moved_devs = apply_link_s1_layout_locked(static_cast<int32_t>(ev.track_index));
+        }
+        for (const auto& id : moved_devs) send_full_snapshot(id);
+        if (!moved_devs.empty()) notify_devices_changed(device_count());
         return;
     }
 
@@ -875,6 +913,7 @@ bool SurfaceBridge::update_device_config(const std::string& device_id, const Dev
         if (patch.follow_mode.has_value()) dev.cfg.follow_mode = *patch.follow_mode;
         if (patch.bank_group.has_value() && !patch.bank_group->empty()) dev.cfg.bank_group = *patch.bank_group;
         if (patch.group_order.has_value()) dev.cfg.group_order = *patch.group_order;
+        if (patch.s1_track_offset.has_value()) dev.cfg.s1_track_offset = *patch.s1_track_offset;
         if (patch.bank_size.has_value() && *patch.bank_size >= 1 && *patch.bank_size <= 64) {
             dev.cfg.bank_size = *patch.bank_size;
         }
@@ -884,7 +923,11 @@ bool SurfaceBridge::update_device_config(const std::string& device_id, const Dev
         dev.cfg.device_view_rev += 1;
         saved_configs_[device_id] = dev.cfg;
 
-        if (dev.cfg.follow_mode == DeviceFollowMode::LinkedBank && !dev.cfg.bank_group.empty()) {
+        if (dev.cfg.follow_mode == DeviceFollowMode::LinkS1) {
+            auto coex = engine_.coexistence_status();
+            int32_t base = (coex.daw_leftmost_track_idx >= 0) ? coex.daw_leftmost_track_idx : last_s1_leftmost_idx_;
+            to_snapshot = apply_link_s1_layout_locked(base);
+        } else if (dev.cfg.follow_mode == DeviceFollowMode::LinkedBank && !dev.cfg.bank_group.empty()) {
             // Find current group anchor offset (from existing linked peers if any, else this device)
             uint32_t base = dev.cfg.bank_offset;
             bool found_peer = false;

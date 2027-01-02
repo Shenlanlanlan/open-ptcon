@@ -221,6 +221,18 @@ std::optional<bridge::BridgeAction> osc_to_bridge_action(
         a.param = bridge::ControlParam::BankNext;
         return a;
     }
+    if (addr == "/bank/nudge_prev" || addr == "/nudge/prev") {
+        a.target_mode = bridge::TargetMode::BridgeSystem;
+        a.op_kind = bridge::ActionOpKind::Momentary;
+        a.param = bridge::ControlParam::NudgePrev;
+        return a;
+    }
+    if (addr == "/bank/nudge_next" || addr == "/nudge/next") {
+        a.target_mode = bridge::TargetMode::BridgeSystem;
+        a.op_kind = bridge::ActionOpKind::Momentary;
+        a.param = bridge::ControlParam::NudgeNext;
+        return a;
+    }
     if (addr == "/bank/offset" && !msg.args.empty()) {
         a.target_mode = bridge::TargetMode::BridgeSystem;
         a.op_kind = bridge::ActionOpKind::SetValue;

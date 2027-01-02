@@ -526,6 +526,20 @@ std::optional<bridge::BridgeAction> ProfileRegistry::translate_inbound(
             act.param = bridge::ControlParam::BankNext;
             return act;
         }
+        if (an == "nudgeprev") {
+            if (has_arg && !bval) return std::nullopt;
+            act.target_mode = bridge::TargetMode::BridgeSystem;
+            act.op_kind = bridge::ActionOpKind::Momentary;
+            act.param = bridge::ControlParam::NudgePrev;
+            return act;
+        }
+        if (an == "nudgenext") {
+            if (has_arg && !bval) return std::nullopt;
+            act.target_mode = bridge::TargetMode::BridgeSystem;
+            act.op_kind = bridge::ActionOpKind::Momentary;
+            act.param = bridge::ControlParam::NudgeNext;
+            return act;
+        }
         if (an == "bankoffset") {
             act.target_mode = bridge::TargetMode::BridgeSystem;
             act.op_kind = bridge::ActionOpKind::SetValue;

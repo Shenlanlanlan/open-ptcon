@@ -127,11 +127,16 @@
       </div>
     </div>
     <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11px">
-      <button id="cm_auto" onclick="setCoexMode('auto')">自动护航 (Auto · 推荐)</button>
-      <button id="cm_coexist_passive" onclick="setCoexMode('coexist_passive')">S1 共存被动让权 (Passive)</button>
+      <button id="cm_auto" onclick="setCoexMode('auto')">自动护航 (Auto)</button>
+      <button id="cm_coexist_passive" onclick="setCoexMode('coexist_passive')">S1 独立护航 (Passive)</button>
+      <button id="cm_coexist_link_s1" onclick="setCoexMode('coexist_link_s1')">🔗 尝试与 S1 双向联机 (LinkS1)</button>
       <button id="cm_standalone" onclick="setCoexMode('standalone')">独立全控 (Standalone)</button>
-      <span class="pill ok" id="coexFocus">S1/PT 当前焦点轨: 等待点击...</span>
       <span class="hint" id="coexNode" style="margin-left:auto">Node ID: -</span>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:10.5px">
+      <span class="pill cyan" id="coexLeftmost">0x71 PT/S1最左轨: -</span>
+      <span class="pill" id="coexAttn">0x4D Attention轨: -</span>
+      <span class="pill ok" id="coexFocus">0x7F 焦点轨: -</span>
     </div>
     <details style="margin-top:6px;font-size:11px;color:#cbd5e1">
       <summary style="cursor:pointer;color:#38bdf8">📖 如何实测与 Avid S1 共存？（点击展开 4 步实操清单）</summary>
@@ -252,7 +257,14 @@ async function loadCoexistence() {
     g.className = j.bank_link_write_suppressed ? 'pill amber' : 'pill ok';
     document.getElementById('coexNode').textContent =
       `Node: 0x${(j.our_node_id || 0).toString(16).toUpperCase()}${j.our_mdns_service ? ' · ' + j.our_mdns_service : ''}`;
-    ['auto', 'coexist_passive', 'standalone'].forEach((m) => {
+    document.getElementById('coexLeftmost').textContent =
+      j.daw_leftmost_track_idx >= 0 ? `0x71 PT/S1最左轨: #${j.daw_leftmost_track_idx + 1} ${j.daw_leftmost_track_name || ''}` : '0x71 PT/S1最左轨: 未检测到';
+    document.getElementById('coexAttn').textContent =
+      j.daw_attention_track_idx >= 0 ? `0x4D Attention轨: #${j.daw_attention_track_idx + 1} ${j.daw_attention_track_name || ''}` : '0x4D Attention轨: -';
+    if (j.daw_focus_track_idx >= 0) {
+      document.getElementById('coexFocus').textContent = `0x7F 焦点轨: #${j.daw_focus_track_idx + 1} ${j.daw_focus_track_name || ''}`;
+    }
+    ['auto', 'coexist_passive', 'coexist_link_s1', 'standalone'].forEach((m) => {
       const b = document.getElementById(`cm_${m}`);
       if (b) b.className = (j.mode === m) ? 'primary' : '';
     });
@@ -344,6 +356,7 @@ async function loadDevices() {
         <select id="dm_${idx}">
           <option value="independent" ${d.follow_mode === 'independent' ? 'selected' : ''}>独立 (Independent)</option>
           <option value="linked" ${d.follow_mode === 'linked' ? 'selected' : ''}>连体并机 (LinkedBank)</option>
+          <option value="link_s1" ${d.follow_mode === 'link_s1' ? 'selected' : ''}>🔗 跟随 S1 联机 (LinkS1)</option>
           <option value="mirror" ${d.follow_mode === 'mirror' ? 'selected' : ''}>镜像同页 (Mirror)</option>
           <option value="follow" ${d.follow_mode === 'follow' ? 'selected' : ''}>跟随选中 (Follow)</option>
         </select>
@@ -351,6 +364,7 @@ async function loadDevices() {
       <td>
         <input class="grp-in" id="dg_${idx}" value="${d.bank_group || 'main'}" title="协同分组名" />
         <input class="num-in" type="number" id="do_${idx}" value="${d.group_order}" title="连体顺序 (0=左)" />
+        <input class="num-in" type="number" id="ds1_${idx}" value="${d.s1_track_offset ?? 8}" title="相对 S1 最左轨偏移（+8=拼S1右侧，0=与S1同页）" />
       </td>
       <td><input class="num-in" type="number" min="1" max="32" id="dw_${idx}" value="${d.bank_size}" /></td>
       <td><input type="checkbox" id="dl_${idx}" ${d.bank_link_pt ? 'checked' : ''} /></td>
@@ -369,6 +383,7 @@ async function applyDevice(idx) {
     follow_mode: document.getElementById(`dm_${idx}`).value,
     bank_group: document.getElementById(`dg_${idx}`).value.trim() || 'main',
     group_order: parseInt(document.getElementById(`do_${idx}`).value, 10) || 0,
+    s1_track_offset: parseInt(document.getElementById(`ds1_${idx}`).value, 10),
     bank_size: parseInt(document.getElementById(`dw_${idx}`).value, 10) || 8,
     bank_link_pt: document.getElementById(`dl_${idx}`).checked
   };
@@ -487,7 +502,7 @@ function connectControlEvents() {
 
 refreshAll();
 connectControlEvents();
-setInterval(() => { fetchDiag(); loadCoexistence(); }, 3000);
+setInterval(() => { fetchDiag(); loadCoexistence(); }, 1000);
 </script>
 </body>
 </html>

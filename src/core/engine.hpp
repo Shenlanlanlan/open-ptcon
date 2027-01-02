@@ -32,6 +32,7 @@ struct HostFeedbackEvent {
         MeterChanged,
         TransportChanged,
         DawFocusChanged,
+        DawLeftmostBankChanged,
         PanParamChanged
     } kind{Kind::HostStateChanged};
 
@@ -53,7 +54,8 @@ struct HostFeedbackEvent {
 enum class CoexistenceMode {
     Auto,            // Automatically yield 0x71 Bank-Link writes whenever EuControl.app is detected
     Standalone,      // Full bidirectional Bank-Link PT (0x71 write + 0x7F follow)
-    CoexistPassive   // Always yield 0x71 Bank-Link writes to Avid S1/EuControl; keep 0x7F focus follow & controls live
+    CoexistPassive,  // Always yield 0x71 Bank-Link writes to Avid S1/EuControl; keep 0x7F focus follow & controls live
+    CoexistLinkS1    // Experimental bidirectional S1 Link: follow 0x71/0x4D/0x7F from PT/S1 AND allow writing 0x71 back
 };
 
 inline std::string coexistence_mode_name(CoexistenceMode m) {
@@ -61,6 +63,7 @@ inline std::string coexistence_mode_name(CoexistenceMode m) {
         case CoexistenceMode::Auto: return "auto";
         case CoexistenceMode::Standalone: return "standalone";
         case CoexistenceMode::CoexistPassive: return "coexist_passive";
+        case CoexistenceMode::CoexistLinkS1: return "coexist_link_s1";
     }
     return "auto";
 }
@@ -68,6 +71,7 @@ inline std::string coexistence_mode_name(CoexistenceMode m) {
 inline CoexistenceMode parse_coexistence_mode(const std::string& s) {
     if (s == "standalone" || s == "Standalone") return CoexistenceMode::Standalone;
     if (s == "coexist_passive" || s == "passive" || s == "coexist") return CoexistenceMode::CoexistPassive;
+    if (s == "coexist_link_s1" || s == "link_s1" || s == "CoexistLinkS1") return CoexistenceMode::CoexistLinkS1;
     return CoexistenceMode::Auto;
 }
 
@@ -79,6 +83,14 @@ struct CoexistenceStatus {
     bool bank_link_write_suppressed{false};
     uint32_t our_node_id{0};
     std::string our_mdns_service;
+    int32_t daw_leftmost_track_idx{-1};
+    std::string daw_leftmost_track_name;
+    std::string daw_leftmost_raw_pid;
+    int32_t daw_attention_track_idx{-1};
+    std::string daw_attention_track_name;
+    int32_t daw_focus_track_idx{-1};
+    std::string daw_focus_track_name;
+    std::vector<std::string> recent_node_callbacks;
 };
 
 struct LiveFaderReadback {
@@ -420,6 +432,15 @@ private:
     std::atomic<bool> refresh_requested_{false};
     std::atomic<int64_t> last_0015_mono_ms_{0};
     std::string last_daw_focus_pid_;
+    std::string last_daw_leftmost_pid_;
+    std::string last_daw_attention_pid_;
+    int32_t last_daw_focus_idx_{-1};
+    std::string last_daw_focus_name_;
+    int32_t last_daw_leftmost_idx_{-1};
+    std::string last_daw_leftmost_name_;
+    int32_t last_daw_attention_idx_{-1};
+    std::string last_daw_attention_name_;
+    std::vector<std::string> recent_node_callbacks_;
     std::thread supervisor_thread_;
 
     std::atomic<bool> running_{false};

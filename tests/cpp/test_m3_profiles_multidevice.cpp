@@ -167,6 +167,23 @@ int main() {
         EXPECT_EQ(sb.get_device_view("unit_left").bank_offset, 0u);
         EXPECT_EQ(sb.get_device_view("unit_right").bank_offset, 4u);
 
+        // Nudge +1 on LinkedBank group -> shifts whole linked pair by +1 (1..4 & 5..8)!
+        bridge::BridgeAction nudge_r;
+        nudge_r.device_id = "unit_right";
+        nudge_r.source = bridge::ActionSource::DeviceInput;
+        nudge_r.param = bridge::ControlParam::NudgeNext;
+        EXPECT_TRUE(sb.handle_device_action(nudge_r));
+        EXPECT_EQ(sb.get_device_view("unit_left").bank_offset, 1u);
+        EXPECT_EQ(sb.get_device_view("unit_right").bank_offset, 5u);
+
+        bridge::BridgeAction nudge_l;
+        nudge_l.device_id = "unit_left";
+        nudge_l.source = bridge::ActionSource::DeviceInput;
+        nudge_l.param = bridge::ControlParam::NudgePrev;
+        EXPECT_TRUE(sb.handle_device_action(nudge_l));
+        EXPECT_EQ(sb.get_device_view("unit_left").bank_offset, 0u);
+        EXPECT_EQ(sb.get_device_view("unit_right").bank_offset, 4u);
+
         // Switch both to Mirror mode -> both share identical offset!
         bridge::DeviceConfigPatch p_mir;
         p_mir.follow_mode = bridge::DeviceFollowMode::Mirror;
@@ -221,7 +238,20 @@ int main() {
         EXPECT_EQ(restored.bank_group, "studio_a");
         EXPECT_EQ(restored.bank_offset, 8u);
 
-        // 5. M4 Coexistence mode switching (Auto / Standalone / CoexistPassive)
+        // LinkS1 mode: when PT/S1 leftmost bank moves to index 2, a console with s1_track_offset=+8 auto-moves to 10!
+        bridge::DeviceConfigPatch s1_patch;
+        s1_patch.follow_mode = bridge::DeviceFollowMode::LinkS1;
+        s1_patch.s1_track_offset = 8;
+        EXPECT_TRUE(sb.update_device_config("focus_strip", s1_patch));
+        core::HostFeedbackEvent s1_ev;
+        s1_ev.kind = core::HostFeedbackEvent::Kind::DawLeftmostBankChanged;
+        s1_ev.track = tracks[2].key;
+        s1_ev.track_index = 2;
+        s1_ev.display_text = tracks[2].name;
+        sb.on_host_feedback(s1_ev);
+        EXPECT_EQ(sb.get_device_view("focus_strip").bank_offset, 10u);
+
+        // 5. M4 Coexistence mode switching (Auto / Standalone / CoexistPassive / CoexistLinkS1)
         EXPECT_TRUE(eng.coexistence_status().mode == core::CoexistenceMode::Auto);
         eng.set_coexistence_mode(core::CoexistenceMode::CoexistPassive);
         EXPECT_TRUE(eng.coexistence_status().mode == core::CoexistenceMode::CoexistPassive);
