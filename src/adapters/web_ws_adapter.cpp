@@ -180,6 +180,19 @@ bool WebWsAdapter::send_ws_text(int fd, const std::string& text) {
     return send_all(fd, frame.data(), frame.size());
 }
 
+void WebWsAdapter::broadcast_ws_event(const OscMessage& msg) {
+    std::vector<int> fds;
+    {
+        std::lock_guard<std::mutex> lk(ws_clients_mu_);
+        fds.assign(ws_clients_.begin(), ws_clients_.end());
+    }
+    if (fds.empty()) return;
+    std::string payload = osc_to_json(msg);
+    for (int fd : fds) {
+        send_ws_text(fd, payload);
+    }
+}
+
 void WebWsAdapter::handle_client(int fd) {
     char req_buf[4096];
     ssize_t n = ::recv(fd, req_buf, sizeof(req_buf) - 1, 0);
@@ -212,6 +225,10 @@ void WebWsAdapter::handle_client(int fd) {
             return;
         }
 
+        {
+            std::lock_guard<std::mutex> lk(ws_clients_mu_);
+            ws_clients_.insert(fd);
+        }
         const std::string dev_id = "web:" + std::to_string(next_client_id_.fetch_add(1));
         bridge::DeviceViewConfig cfg;
         cfg.device_id = dev_id;
@@ -304,6 +321,10 @@ void WebWsAdapter::handle_client(int fd) {
                     }
                 }
             }
+        }
+        {
+            std::lock_guard<std::mutex> lk(ws_clients_mu_);
+            ws_clients_.erase(fd);
         }
         bridge_.unregister_device(dev_id);
         ::close(fd);
@@ -414,11 +435,65 @@ void WebWsAdapter::handle_client(int fd) {
         path_part = target_url.substr(0, qpos);
         query_part = target_url.substr(qpos + 1);
     }
+    // Support CORS preflight for decoupled desktop / web frontends (Tauri, Electron, SwiftUI, Vite, etc.)
+    if (method == "OPTIONS") {
+        std::string pre =
+            "HTTP/1.1 204 No Content\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Content-Type\r\n"
+            "Access-Control-Max-Age: 86400\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(fd, pre.data(), pre.size());
+        ::close(fd);
+        return;
+    }
+
+    // Versioned Control Plane API normalization: /api/v1/... -> /api/...
+    if (path_part.rfind("/api/v1/", 0) == 0) {
+        path_part = "/api/" + path_part.substr(8);
+    }
     auto qparams = parse_query(query_part);
 
+    std::string http_status = "200 OK";
     std::string body;
     std::string ctype = "text/html; charset=utf-8";
-    if (path_part == "/api/diagnostics") {
+    if (path_part == "/api/info") {
+        ctype = "application/json; charset=utf-8";
+        std::ostringstream js;
+        js << "{\"service\":\"open-ptcon\",\"api_version\":1,\"headless\":" << (web_dir_.empty() ? "true" : "false")
+           << ",\"ws_path\":\"/ws\",\"endpoints\":["
+           << "\"/api/v1/info\",\"/api/v1/diagnostics\",\"/api/v1/coexistence\",\"/api/v1/tracks\","
+           << "\"/api/v1/devices\",\"/api/v1/device/config\",\"/api/v1/profiles\","
+           << "\"/api/v1/profiles/import\",\"/api/v1/profiles/reload\",\"/api/v1/profiles/delete\"]}";
+        body = js.str();
+    } else if (path_part == "/api/coexistence") {
+        ctype = "application/json; charset=utf-8";
+        if (method == "POST") {
+            auto pr = profiles::parse_json(req_body);
+            if (pr.ok && pr.value.is_object()) {
+                std::string m = pr.value.get_string("mode");
+                if (!m.empty()) engine_.set_coexistence_mode(core::parse_coexistence_mode(m));
+            } else if (qparams.count("mode")) {
+                engine_.set_coexistence_mode(core::parse_coexistence_mode(qparams["mode"]));
+            }
+            auto st = engine_.coexistence_status();
+            broadcast_ws_event({"/bridge/coexistence_changed",
+                                {core::coexistence_mode_name(st.mode),
+                                 static_cast<int32_t>(st.bank_link_write_suppressed ? 1 : 0)}});
+        }
+        auto st = engine_.coexistence_status();
+        std::ostringstream js;
+        js << "{\"ok\":true"
+           << ",\"mode\":\"" << core::coexistence_mode_name(st.mode) << "\""
+           << ",\"protools_running\":" << (st.protools_running ? "true" : "false")
+           << ",\"eucontrol_running\":" << (st.eucontrol_running ? "true" : "false")
+           << ",\"mc_client_running\":" << (st.mc_client_running ? "true" : "false")
+           << ",\"bank_link_write_suppressed\":" << (st.bank_link_write_suppressed ? "true" : "false")
+           << ",\"our_node_id\":" << st.our_node_id
+           << ",\"our_mdns_service\":\"" << json_esc(st.our_mdns_service) << "\"}";
+        body = js.str();
+    } else if (path_part == "/api/diagnostics") {
         body = engine_.diagnostics_json();
         ctype = "application/json; charset=utf-8";
     } else if (path_part == "/api/tracks") {
@@ -726,9 +801,12 @@ void WebWsAdapter::handle_client(int fd) {
     } else if (path_part == "/api/profiles/import") {
         ctype = "application/json; charset=utf-8";
         if (!profiles_) {
+            http_status = "503 Service Unavailable";
             body = "{\"ok\":false,\"error\":\"profile registry unavailable\"}";
         } else {
             auto r = profiles_->import_profile_json(req_body, true);
+            if (!r.ok) http_status = "400 Bad Request";
+            else broadcast_ws_event({"/bridge/profiles_changed", {static_cast<int32_t>(profiles_->list_profiles().size())}});
             std::ostringstream js;
             js << "{\"ok\":" << (r.ok ? "true" : "false")
                << ",\"profile_id\":\"" << json_esc(r.profile_id) << "\""
@@ -742,6 +820,7 @@ void WebWsAdapter::handle_client(int fd) {
             body = "{\"ok\":false,\"count\":0}";
         } else {
             size_t cnt = profiles_->reload_from_disk();
+            broadcast_ws_event({"/bridge/profiles_changed", {static_cast<int32_t>(cnt)}});
             body = "{\"ok\":true,\"count\":" + std::to_string(cnt) + "}";
         }
     } else if (path_part == "/api/profiles/delete") {
@@ -753,6 +832,11 @@ void WebWsAdapter::handle_client(int fd) {
         }
         std::string derr;
         bool ok = profiles_ && profiles_->delete_profile(pid, &derr);
+        if (ok && profiles_) {
+            broadcast_ws_event({"/bridge/profiles_changed", {static_cast<int32_t>(profiles_->list_profiles().size())}});
+        } else {
+            http_status = "400 Bad Request";
+        }
         body = std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"error\":\"" + json_esc(derr) + "\"}";
     } else if (path_part == "/api/devices") {
         ctype = "application/json; charset=utf-8";
@@ -832,6 +916,10 @@ void WebWsAdapter::handle_client(int fd) {
                 body = js.str();
             }
         }
+    } else if (web_dir_.empty()) {
+        // Headless Control Plane mode: no static HTML served; return API discovery JSON!
+        ctype = "application/json; charset=utf-8";
+        body = "{\"service\":\"open-ptcon\",\"headless\":true,\"api_base\":\"/api/v1\",\"ws\":\"/ws\"}";
     } else if (path_part == "/devices" || path_part == "/devices.html") {
         std::ifstream ifs(web_dir_ / "devices.html");
         if (ifs) {
@@ -862,8 +950,11 @@ void WebWsAdapter::handle_client(int fd) {
     }
 send_http:
     std::ostringstream http;
-    http << "HTTP/1.1 200 OK\r\n"
+    http << "HTTP/1.1 " << http_status << "\r\n"
          << "Content-Type: " << ctype << "\r\n"
+         << "Access-Control-Allow-Origin: *\r\n"
+         << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+         << "Access-Control-Allow-Headers: Content-Type\r\n"
          << "Content-Length: " << body.size() << "\r\n"
          << "Connection: close\r\n\r\n"
          << body;

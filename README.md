@@ -50,6 +50,8 @@ Tested live against **Pro Tools 2026.4** on macOS (isolated temporary sessions, 
 | **Channel Strips / 通道条** | Track enumeration (names, colors, types), bidirectional Volume Faders (`et=1` Touch + 1024-step dB table), Mute / Solo / Select / Record Arm + LED callbacks | **1.53 ms** explicit-touch RTT / **2.30 ms** auto-touch RTT; Mute/Solo/Select **1.75–2.56 ms** |
 | **Live Metering / 实时电平表** | `EUBM` UDP batched Main (`p23=63`) + Gain Reduction (`p23=73`) meters across multi-page banking, 30 FPS per-device throttling, zero slot leaks | 16-track Page 1 ↔ Page 2 verified (`-18.0 dBFS` → `0.7` exact, zero cross-talk, `unsafe_slots=0`) |
 | **Multi-Surface, Cooperation & Profiles / 多设备协同与插件式 Profile** | Simultaneous UDP OSC + WebSocket devices, **4 cooperation modes** (`Independent`, `LinkedBank` gang/spill, `Mirror`, `FollowSelected`), **Bank Link PT**, **Tier-1 declarative JSON Profile system** (`profiles/<id>/`, hot plugin-style import via `/devices`, shipped `default_osc` / `touchosc_simple` / `diy_atmos_joystick`) | 6/6 CTest suites + live multi-device browser verification (linked `#1–8` + `#9–16` & live DIY profile install) |
+| **M4 Official Avid S1 / EuControl Coexistence / 官方 S1 共存护航** | Collision-proof mDNS node ID (`2,000,000+`), live `EuControl`/`MC_Client` detection, switchable `auto` / `coexist_passive` / `standalone` modes that yield `0x71` Bank-Link writes to Avid S1 while keeping `0x7F` focus follow & independent faders/meters/panner active | Unit tested + zero-mutation live verifier (`tests/live/verify_m4_eucontrol_coexistence.py`) |
+| **Headless Control Plane API / 前后端分离架构** | `--headless` pure-daemon mode, full CORS + `OPTIONS` preflight, versioned `/api/v1/*` REST API, and real-time WebSocket management events (`/bridge/devices_changed`, `/bridge/profiles_changed`, `/bridge/coexistence_changed`) for Tauri/Electron/SwiftUI/Qt consoles | Verified headless CORS/REST/WS contract (`docs/CONTROL_PLANE_API.md`) |
 | **Transport & Global Commands / 走带与全局命令** | Play / Stop / Record / Loop + full **1,211 Pro Tools native commands** tree enumeration & execution | All **1,211** commands enumerated in **26.0 ms**; Play/Stop verified via PTSL |
 | **Automation Mode / 自动化模式** | Read & set track Automation Mode (`Off`, `Read`, `Write`, `Touch`, `Latch`, `Touch/Latch`) via `role=19` + 12-entry table | `Off → Touch → Read` confirmed by live `0x002F` readback |
 | **AAX Plugins / AAX 插件全控** | Headless plugin catalog browsing (45 categories), mount/unmount on slots A–J, read all parameters & live `TSIL` display strings, relative parameter nudge, bypass toggle (`prim=9` active LED), plugin window open/close (`Attr 80`) | Mounted `Dyn3 Compressor/Limiter`, nudged `Threshold` `-24.0 dB → -24.2 dB`, Bypass ON/OFF verified (`43–74 ms`), clean unmount |
@@ -111,11 +113,13 @@ Prerequisites:
 | `/transport/play`, `stop`, `record`, `loop` | `1` | Device → Bridge | Transport controls |
 | `/cmd/exec` | `string path` | Device → Bridge | Execute any of Pro Tools' 1,211 native commands (e.g. `Edit/Undo`) |
 
-### Local HTTP Diagnostics & Inspection API
-Available on `--http-port` (default `8080`):
-- `GET /api/profiles` / `POST /api/profiles/import` / `POST /api/profiles/reload` / `POST /api/profiles/delete` — manage & hot-import Tier-1 declarative JSON device profiles
-- `GET /api/devices` / `POST /api/device/config` — inspect connected surfaces and live-switch cooperation mode (`independent` / `linked` / `mirror` / `follow`), group/order, bank width, and bound profile
-- `GET /api/diagnostics` — live engine health, epoch/session/topology IDs, slot pool & queue counters
+### Local HTTP Control Plane API (`/api/v1/*`)
+See [`docs/CONTROL_PLANE_API.md`](docs/CONTROL_PLANE_API.md) for the full headless REST + WebSocket contract (CORS enabled, `--headless` supported). Key endpoints on `--http-port` (default `8080`):
+- `GET /api/v1/info` — service metadata & endpoint directory
+- `GET /api/v1/coexistence` / `POST /api/v1/coexistence` — inspect & switch Avid S1 / EuControl coexistence mode (`auto` / `coexist_passive` / `standalone`)
+- `GET /api/v1/profiles` / `POST /api/v1/profiles/import` / `POST /api/v1/profiles/reload` / `POST /api/v1/profiles/delete` — manage & hot-import Tier-1 declarative JSON device profiles
+- `GET /api/v1/devices` / `POST /api/v1/device/config` — inspect connected surfaces and live-switch cooperation mode (`independent` / `linked` / `mirror` / `follow`), group/order, bank width, and bound profile
+- `GET /api/v1/diagnostics` — live engine health, epoch/session/topology IDs, slot pool & queue counters
 - `GET /api/tracks` — live track list
 - `GET /api/commands[?q=filter]` — enumerate all 1,211 Pro Tools commands
 - `GET /api/exec?q=<command_path>` — execute a global command
@@ -131,11 +135,11 @@ Available on `--http-port` (default `8080`):
 
 ## Project Status & Roadmap / 当前状态与路线图
 
-- **Completed**: C++20 core engine, full EUCON protocol feature parity (faders, switches, meters, multi-page banking, Bank Link PT, transport, automation mode, AAX plugins, sends/I/O, 1,211 commands, 1:1 Pro Tools Surround/Atmos 3D Panner), **Multi-Device Cooperation Modes (`Independent` / `LinkedBank` / `Mirror` / `FollowSelected`)**, **Tier-1 Declarative Device Profile System** with plugin-style hot JSON import (`/devices`), UDP OSC + WebSocket adapters, 6 offline CTest suites, and live Pro Tools verification.
+- **Completed**: C++20 core engine, full EUCON protocol feature parity (faders, switches, meters, multi-page banking, Bank Link PT, transport, automation mode, AAX plugins, sends/I/O, 1,211 commands, 1:1 Pro Tools Surround/Atmos 3D Panner), **Multi-Device Cooperation Modes (`Independent` / `LinkedBank` / `Mirror` / `FollowSelected`)**, **Tier-1 Declarative Device Profile System** (`/devices`), **M4 Avid S1 / EuControl Coexistence Guard** (`auto` / `coexist_passive` / `standalone`), **Headless Frontend-Decoupled Control Plane API** (`--headless`, CORS, `/api/v1/*`, WS events), **MCU & SSL UF8 Technical Blueprint** (`docs/MCU_UF8_SPEC.md`), UDP OSC + WebSocket adapters, and 6 offline CTest suites.
 - **Upcoming**:
+  - **Open MCU MIDI Adapter (SSL UF8 Priority #1)**: Implement `CoreMIDI` / `WinMM` `MidiMcuAdapter` + declarative `profiles/ssl_uf8_mcu/` & `profiles/xtouch_mcu/` per [`docs/MCU_UF8_SPEC.md`](docs/MCU_UF8_SPEC.md).
   - **M2.5 Endurance & Studio Hardening**: 30+ minute soak test, same-GUID clone switch, and disconnect/reconnect stress gate (runs against isolated temporary Pro Tools sessions).
-  - **M4 Official Avid S1 Coexistence**: Dedicated experiment for hybrid/coexistence workflows alongside `EuControl`.
-  - **M5 Tier-2 External Extensions & Windows Port**: Out-of-process hardware extensions (e.g. USB/MIDI/HID), macOS menu-bar UI, and Windows `IPlatform` (`Bonjour` / Winsock2) port.
+  - **M5 Standalone Desktop Console & Windows Port**: Lightweight native/desktop console consuming `/api/v1` + `/ws`, plus Windows `IPlatform` (`Bonjour` / Winsock2 / WinMM) port.
 
 ---
 

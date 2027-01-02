@@ -50,6 +50,37 @@ struct HostFeedbackEvent {
     int64_t event_mono_ms{0};
 };
 
+enum class CoexistenceMode {
+    Auto,            // Automatically yield 0x71 Bank-Link writes whenever EuControl.app is detected
+    Standalone,      // Full bidirectional Bank-Link PT (0x71 write + 0x7F follow)
+    CoexistPassive   // Always yield 0x71 Bank-Link writes to Avid S1/EuControl; keep 0x7F focus follow & controls live
+};
+
+inline std::string coexistence_mode_name(CoexistenceMode m) {
+    switch (m) {
+        case CoexistenceMode::Auto: return "auto";
+        case CoexistenceMode::Standalone: return "standalone";
+        case CoexistenceMode::CoexistPassive: return "coexist_passive";
+    }
+    return "auto";
+}
+
+inline CoexistenceMode parse_coexistence_mode(const std::string& s) {
+    if (s == "standalone" || s == "Standalone") return CoexistenceMode::Standalone;
+    if (s == "coexist_passive" || s == "passive" || s == "coexist") return CoexistenceMode::CoexistPassive;
+    return CoexistenceMode::Auto;
+}
+
+struct CoexistenceStatus {
+    CoexistenceMode mode{CoexistenceMode::Auto};
+    bool protools_running{false};
+    bool eucontrol_running{false};
+    bool mc_client_running{false};
+    bool bank_link_write_suppressed{false};
+    uint32_t our_node_id{0};
+    std::string our_mdns_service;
+};
+
 struct LiveFaderReadback {
     bool ok{false};
     uint16_t index{0};
@@ -152,6 +183,8 @@ public:
     virtual void on_device_disconnected(const std::string& device_id) = 0;
     virtual void tick_timeouts(int64_t non_capacitive_touch_timeout_ms) = 0;
     virtual std::string diagnostics_json() const = 0;
+    virtual CoexistenceStatus coexistence_status() const { return {}; }
+    virtual void set_coexistence_mode(CoexistenceMode mode) { (void)mode; }
 };
 
 // Production C++20 EuDOFEngine (real local Pro Tools EuDOF/EUBM transport + dry-run mode).
@@ -238,6 +271,8 @@ public:
     void on_device_disconnected(const std::string& device_id) override;
     void tick_timeouts(int64_t non_capacitive_touch_timeout_ms) override;
     std::string diagnostics_json() const override;
+    CoexistenceStatus coexistence_status() const override;
+    void set_coexistence_mode(CoexistenceMode mode) override;
 
 private:
     void init_dry_run_tracks();
@@ -355,6 +390,13 @@ private:
     bool cb_connected_{false};
     std::thread cb_thread_;
     std::unique_ptr<platform::MdnsRegistration> mdns_reg_;
+    std::string our_mdns_service_;
+    std::atomic<CoexistenceMode> coexistence_mode_{CoexistenceMode::Auto};
+    mutable std::mutex peer_cache_mu_;
+    mutable int64_t last_peer_probe_ms_{0};
+    mutable platform::EuconPeerStatus cached_peers_{};
+    platform::EuconPeerStatus probe_peers_cached() const;
+    bool should_suppress_bank_link_write() const;
 
     std::thread keepalive_thread_;
     int udp_fd_{-1};

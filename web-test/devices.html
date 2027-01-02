@@ -111,6 +111,28 @@
 
   <div id="toast" class="toast"></div>
 
+  <!-- M4 Avid S1 / EuControl Coexistence Control Card -->
+  <div class="card">
+    <div class="card-hdr">
+      <div>
+        <h2>Avid S1 / EuControl 同机共存护航（M4）</h2>
+        <div class="hint">与官方 EuControl / Avid S1 同机运行时自动让出 Pro Tools 窗口 Bank-Link（0x71）主控权，避免抢页，同时保持双向焦点跟随、推子、声像与电平表独立畅通</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <span class="pill" id="coexPt">Pro Tools: -</span>
+        <span class="pill" id="coexEuc">EuControl: -</span>
+        <span class="pill" id="coexMc">MC_Client: -</span>
+        <span class="pill cyan" id="coexGuard">0x71 护航: -</span>
+      </div>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11px">
+      <button id="cm_auto" onclick="setCoexMode('auto')">自动护航 (Auto · 推荐)</button>
+      <button id="cm_coexist_passive" onclick="setCoexMode('coexist_passive')">S1 共存被动让权 (Passive)</button>
+      <button id="cm_standalone" onclick="setCoexMode('standalone')">独立全控 (Standalone)</button>
+      <span class="hint" id="coexNode" style="margin-left:auto">Node ID: -</span>
+    </div>
+  </div>
+
   <!-- Connected Devices & Multi-Device Cooperation Modes -->
   <div class="card">
     <div class="card-hdr">
@@ -175,6 +197,15 @@
 </div>
 
 <script>
+// Frontend-Backend decoupled API configuration:
+// External desktop consoles (Tauri / Electron / SwiftUI / Vite) can open this page with ?api=http://127.0.0.1:8080
+const API_BASE = (new URLSearchParams(location.search).get('api') || window.OPEN_PTCON_API || '').replace(/\/+$/, '');
+const apiUrl = (path) => `${API_BASE}${path}`;
+const wsUrl = () => {
+  if (API_BASE) return API_BASE.replace(/^http/, 'ws') + '/ws';
+  return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
+};
+
 let profiles = [];
 let devices = [];
 
@@ -186,15 +217,52 @@ function showToast(ok, msg) {
 
 async function fetchDiag() {
   try {
-    const r = await fetch('/api/diagnostics');
+    const r = await fetch(apiUrl('/api/v1/diagnostics'));
     const j = await r.json();
     document.getElementById('diagPill').textContent =
       `LAN ${j.lan_ip} | ${j.host_state} | ${j.dry_run ? 'DRY-RUN' : 'LIVE PT'}`;
   } catch (_) {}
 }
 
+async function loadCoexistence() {
+  try {
+    const r = await fetch(apiUrl('/api/v1/coexistence'));
+    const j = await r.json();
+    const setP = (id, lbl, on, onCls = 'ok') => {
+      const el = document.getElementById(id);
+      el.textContent = `${lbl}: ${on ? '运行中' : '未启动'}`;
+      el.className = on ? `pill ${onCls}` : 'pill';
+    };
+    setP('coexPt', 'Pro Tools', !!j.protools_running, 'ok');
+    setP('coexEuc', 'EuControl', !!j.eucontrol_running, 'amber');
+    setP('coexMc', 'MC_Client', !!j.mc_client_running, 'cyan');
+    const g = document.getElementById('coexGuard');
+    g.textContent = j.bank_link_write_suppressed ? '0x71 护航: 已让权给 S1' : '0x71 护航: 本机直控';
+    g.className = j.bank_link_write_suppressed ? 'pill amber' : 'pill ok';
+    document.getElementById('coexNode').textContent =
+      `Node: 0x${(j.our_node_id || 0).toString(16).toUpperCase()}${j.our_mdns_service ? ' · ' + j.our_mdns_service : ''}`;
+    ['auto', 'coexist_passive', 'standalone'].forEach((m) => {
+      const b = document.getElementById(`cm_${m}`);
+      if (b) b.className = (j.mode === m) ? 'primary' : '';
+    });
+  } catch (_) {}
+}
+
+async function setCoexMode(mode) {
+  const r = await fetch(apiUrl('/api/v1/coexistence'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode })
+  });
+  const j = await r.json();
+  if (j.ok) {
+    showToast(true, `共存模式已切换为 ${j.mode}（0x71 让权=${j.bank_link_write_suppressed ? '开启' : '关闭'}）`);
+    await loadCoexistence();
+  }
+}
+
 async function loadProfiles() {
-  const r = await fetch('/api/profiles');
+  const r = await fetch(apiUrl('/api/v1/profiles'));
   const j = await r.json();
   profiles = j.profiles || [];
   document.getElementById('profCount').textContent = `${profiles.length} 个 Profile`;
@@ -232,7 +300,7 @@ async function loadProfiles() {
 }
 
 async function loadDevices() {
-  const r = await fetch('/api/devices');
+  const r = await fetch(apiUrl('/api/v1/devices'));
   const j = await r.json();
   devices = j.devices || [];
   document.getElementById('devCount').textContent = `${devices.length} 台设备`;
@@ -293,7 +361,7 @@ async function applyDevice(idx) {
     bank_size: parseInt(document.getElementById(`dw_${idx}`).value, 10) || 8,
     bank_link_pt: document.getElementById(`dl_${idx}`).checked
   };
-  const r = await fetch('/api/device/config', {
+  const r = await fetch(apiUrl('/api/v1/device/config'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
@@ -308,14 +376,14 @@ async function applyDevice(idx) {
 }
 
 async function reloadProfiles() {
-  const r = await fetch('/api/profiles/reload', { method: 'POST' });
+  const r = await fetch(apiUrl('/api/v1/profiles/reload'), { method: 'POST' });
   const j = await r.json();
   showToast(true, `重新扫描 profiles/ 完成，当前共 ${j.count} 个 Profile`);
   await refreshAll();
 }
 
 async function deleteProfile(id) {
-  const r = await fetch(`/api/profiles/delete?id=${encodeURIComponent(id)}`, { method: 'POST' });
+  const r = await fetch(apiUrl(`/api/v1/profiles/delete?id=${encodeURIComponent(id)}`), { method: 'POST' });
   const j = await r.json();
   if (j.ok) {
     showToast(true, `已卸载 Profile: ${id}`);
@@ -364,7 +432,7 @@ function fillSampleProfile() {
 async function importProfile() {
   const txt = document.getElementById('importJson').value.trim();
   if (!txt) { showToast(false, '请先粘贴或选择 JSON Profile'); return; }
-  const r = await fetch('/api/profiles/import', {
+  const r = await fetch(apiUrl('/api/v1/profiles/import'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: txt
@@ -380,12 +448,30 @@ async function importProfile() {
 
 async function refreshAll() {
   await fetchDiag();
+  await loadCoexistence();
   await loadProfiles();
   await loadDevices();
 }
 
+// Subscribe to real-time Control Plane WebSocket push events (zero polling required!)
+function connectControlEvents() {
+  try {
+    const ws = new WebSocket(wsUrl());
+    ws.onmessage = (ev) => {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.addr === '/bridge/devices_changed') loadDevices();
+        else if (m.addr === '/bridge/profiles_changed') { loadProfiles(); loadDevices(); }
+        else if (m.addr === '/bridge/coexistence_changed') loadCoexistence();
+      } catch (_) {}
+    };
+    ws.onclose = () => setTimeout(connectControlEvents, 2000);
+  } catch (_) {}
+}
+
 refreshAll();
-setInterval(fetchDiag, 3000);
+connectControlEvents();
+setInterval(() => { fetchDiag(); loadCoexistence(); }, 3000);
 </script>
 </body>
 </html>

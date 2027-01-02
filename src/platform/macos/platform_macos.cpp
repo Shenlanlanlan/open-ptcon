@@ -74,6 +74,14 @@ public:
         return "/usr/local/lib/libEuCon2.dylib";
     }
 
+    EuconPeerStatus detect_eucon_peers() const override {
+        EuconPeerStatus st;
+        st.protools_running = !trim(run_capture("pgrep -x 'Pro Tools' 2>/dev/null")).empty();
+        st.eucontrol_running = !trim(run_capture("pgrep -x 'EuControl' 2>/dev/null")).empty();
+        st.mc_client_running = !trim(run_capture("pgrep -x 'MC_Client' 2>/dev/null")).empty();
+        return st;
+    }
+
     std::optional<uint16_t> find_protools_eudof_port() const override {
         const std::string pid_out = trim(run_capture("pgrep -x 'Pro Tools' 2>/dev/null"));
         if (pid_out.empty()) return std::nullopt;

@@ -383,8 +383,13 @@ bool EuDOFEngine::connect_and_attach_live() {
     }
     cb_thread_ = std::thread(&EuDOFEngine::callback_server_loop, this, lfd, new_epoch);
 
-    uint32_t node_num = 990000u + (our_node_id_ & 0x3FFFu);
+    // Use 2,000,000+ range so our mDNS node_num NEVER collides with Avid Pro Tools / EuControl (pid * 10 < 1,000,000)!
+    uint32_t node_num = 2000000u + (our_node_id_ & 0x7FFFFu);
     std::string svc_name = "EUCON_Node_Browser " + mdns.host_mac_id + " " + std::to_string(node_num);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        our_mdns_service_ = svc_name;
+    }
     if (!running_.load()) return false;
     mdns_reg_ = platform_->register_mdns_service(svc_name, mdns.service_type, cb_port, mdns.host_mac_id, node_num);
     for (int i = 0; i < 11 && running_.load(); ++i) {
@@ -1282,6 +1287,7 @@ bool EuDOFEngine::release_strip(const TrackKey& track, const std::string& consum
 
 void EuDOFEngine::notify_bank_leftmost(const TrackKey& leftmost_track, uint32_t bank_width) {
     if (dry_run_ || leftmost_track.handle_id == 0) return;
+    if (should_suppress_bank_link_write()) return;  // M4 Coexistence: yield 0x71 Bank-Link master to Avid S1/EuControl!
     std::string pid;
     auto rpid = rpc_call(wire::build_get_proc_str_attr_0018(
                              pt_node_id_, leftmost_track.handle_id, leftmost_track.handle_gen, wire::ATTR_PROC_PID),
@@ -3461,8 +3467,47 @@ void EuDOFEngine::tick_timeouts(int64_t non_capacitive_touch_timeout_ms) {
     }
 }
 
+platform::EuconPeerStatus EuDOFEngine::probe_peers_cached() const {
+    if (dry_run_) return {};
+    const int64_t now = platform_->monotonic_ms();
+    std::lock_guard<std::mutex> lk(peer_cache_mu_);
+    if (last_peer_probe_ms_ == 0 || (now - last_peer_probe_ms_) >= 1500) {
+        cached_peers_ = platform_->detect_eucon_peers();
+        last_peer_probe_ms_ = now;
+    }
+    return cached_peers_;
+}
+
+bool EuDOFEngine::should_suppress_bank_link_write() const {
+    const auto mode = coexistence_mode_.load();
+    if (mode == CoexistenceMode::Standalone) return false;
+    if (mode == CoexistenceMode::CoexistPassive) return true;
+    return probe_peers_cached().eucontrol_running;
+}
+
+CoexistenceStatus EuDOFEngine::coexistence_status() const {
+    CoexistenceStatus st;
+    st.mode = coexistence_mode_.load();
+    auto peers = probe_peers_cached();
+    st.protools_running = peers.protools_running;
+    st.eucontrol_running = peers.eucontrol_running;
+    st.mc_client_running = peers.mc_client_running;
+    st.bank_link_write_suppressed = should_suppress_bank_link_write();
+    st.our_node_id = our_node_id_;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        st.our_mdns_service = our_mdns_service_;
+    }
+    return st;
+}
+
+void EuDOFEngine::set_coexistence_mode(CoexistenceMode mode) {
+    coexistence_mode_.store(mode);
+}
+
 std::string EuDOFEngine::diagnostics_json() const {
     auto id = topology_.identity();
+    auto coex = coexistence_status();
     std::ostringstream oss;
     size_t transport_cnt = 0;
     {
@@ -3474,6 +3519,11 @@ std::string EuDOFEngine::diagnostics_json() const {
         << "\"session_name\":\"" << session_name() << "\","
         << "\"dry_run\":" << (dry_run_ ? "true" : "false") << ","
         << "\"eucon_lib_installed\":" << (platform_->is_eucon_runtime_installed() ? "true" : "false") << ","
+        << "\"eucontrol_running\":" << (coex.eucontrol_running ? "true" : "false") << ","
+        << "\"mc_client_running\":" << (coex.mc_client_running ? "true" : "false") << ","
+        << "\"coexistence_mode\":\"" << coexistence_mode_name(coex.mode) << "\","
+        << "\"bank_link_write_suppressed\":" << (coex.bank_link_write_suppressed ? "true" : "false") << ","
+        << "\"our_node_id\":" << coex.our_node_id << ","
         << "\"lan_ip\":\"" << platform_->local_lan_ipv4() << "\","
         << "\"pt_port\":" << pt_port_ << ","
         << "\"pt_node_id\":" << pt_node_id_ << ","

@@ -13,6 +13,12 @@ struct MdnsHostInfo {
     std::string host_mac_id;   // e.g. "00-11-22-33-44-55"
 };
 
+struct EuconPeerStatus {
+    bool protools_running{false};
+    bool eucontrol_running{false};
+    bool mc_client_running{false};
+};
+
 class MdnsRegistration {
 public:
     virtual ~MdnsRegistration() = default;
@@ -27,6 +33,9 @@ public:
     // Existence check ONLY — opendof-bridge NEVER links, bundles, or dlopens Avid's closed library.
     virtual bool is_eucon_runtime_installed() const = 0;
     virtual std::string eucon_runtime_expected_path() const = 0;
+
+    // Detect co-resident EUCON host / official Avid EuControl processes (for M4 S1 coexistence).
+    virtual EuconPeerStatus detect_eucon_peers() const = 0;
 
     // Discover Pro Tools' local loopback EuDOF TCP port (excluding PTSL 31416).
     virtual std::optional<uint16_t> find_protools_eudof_port() const = 0;

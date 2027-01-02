@@ -95,8 +95,11 @@ private:
 class SurfaceBridge {
 public:
     using DeviceSendFn = std::function<void(const BridgeAction&)>;
+    using DevicesChangedCb = std::function<void(size_t)>;
 
     explicit SurfaceBridge(core::ICoreEngine& engine);
+
+    void set_devices_changed_callback(DevicesChangedCb cb);
 
     void register_device(const DeviceViewConfig& cfg, DeviceSendFn send_fn);
     void unregister_device(const std::string& device_id);
@@ -145,6 +148,8 @@ private:
     bool egress_dirty_{false};
     std::map<std::string, DeviceSlot> devices_;
     std::optional<core::TrackKey> selected_track_;
+    DevicesChangedCb devices_changed_cb_;
+    void notify_devices_changed(size_t count);
 };
 
 }  // namespace opendof::bridge

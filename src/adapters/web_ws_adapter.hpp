@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -28,6 +29,7 @@ public:
     bool start();
     void stop();
     uint16_t bound_port() const { return bound_port_; }
+    void broadcast_ws_event(const OscMessage& msg);
 
 private:
     void accept_loop();
@@ -45,6 +47,8 @@ private:
     std::thread accept_thread_;
     std::atomic<uint64_t> next_client_id_{1};
     std::mutex ws_send_mu_;
+    std::mutex ws_clients_mu_;
+    std::set<int> ws_clients_;
 };
 
 }  // namespace opendof::adapters

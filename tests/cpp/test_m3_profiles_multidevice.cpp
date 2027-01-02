@@ -205,6 +205,15 @@ int main() {
         EXPECT_EQ(sb.get_device_view("focus_strip").bank_offset, 8u);
 
         EXPECT_EQ(sb.list_devices().size(), 3u);
+
+        // 5. M4 Coexistence mode switching (Auto / Standalone / CoexistPassive)
+        EXPECT_TRUE(eng.coexistence_status().mode == core::CoexistenceMode::Auto);
+        eng.set_coexistence_mode(core::CoexistenceMode::CoexistPassive);
+        EXPECT_TRUE(eng.coexistence_status().mode == core::CoexistenceMode::CoexistPassive);
+        EXPECT_TRUE(eng.coexistence_status().bank_link_write_suppressed);
+        eng.set_coexistence_mode(core::CoexistenceMode::Standalone);
+        EXPECT_TRUE(eng.coexistence_status().mode == core::CoexistenceMode::Standalone);
+        EXPECT_TRUE(!eng.coexistence_status().bank_link_write_suppressed);
         eng.stop();
     }
 

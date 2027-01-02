@@ -46,8 +46,23 @@ SurfaceBridge::SurfaceBridge(core::ICoreEngine& engine) : engine_(engine) {
     engine_.set_feedback_callback([this](const core::HostFeedbackEvent& ev) { on_host_feedback(ev); });
 }
 
+void SurfaceBridge::set_devices_changed_callback(DevicesChangedCb cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    devices_changed_cb_ = std::move(cb);
+}
+
+void SurfaceBridge::notify_devices_changed(size_t count) {
+    DevicesChangedCb cb;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cb = devices_changed_cb_;
+    }
+    if (cb) cb(count);
+}
+
 void SurfaceBridge::register_device(const DeviceViewConfig& cfg, DeviceSendFn send_fn) {
     std::vector<std::string> to_snapshot;
+    size_t cnt = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto& slot = devices_[cfg.device_id];
@@ -61,13 +76,16 @@ void SurfaceBridge::register_device(const DeviceViewConfig& cfg, DeviceSendFn se
             sync_device_upstream_subscriptions_locked(slot);
             to_snapshot.push_back(cfg.device_id);
         }
+        cnt = devices_.size();
     }
     for (const auto& id : to_snapshot) send_full_snapshot(id);
+    notify_devices_changed(cnt);
 }
 
 void SurfaceBridge::unregister_device(const std::string& device_id) {
     std::vector<core::TrackKey> to_release;
     std::vector<std::string> to_snapshot;
+    size_t cnt = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = devices_.find(device_id);
@@ -87,12 +105,14 @@ void SurfaceBridge::unregister_device(const std::string& device_id) {
             }
             if (found) to_snapshot = apply_linked_group_layout_locked(group, base);
         }
+        cnt = devices_.size();
     }
     engine_.on_device_disconnected(device_id);
     for (const auto& tk : to_release) {
         engine_.release_strip(tk, device_id);
     }
     for (const auto& id : to_snapshot) send_full_snapshot(id);
+    notify_devices_changed(cnt);
 }
 
 void SurfaceBridge::sync_device_upstream_subscriptions_locked(DeviceSlot& dev, bool allow_bank_clamp) {
@@ -860,6 +880,7 @@ bool SurfaceBridge::update_device_config(const std::string& device_id, const Dev
     }
     std::set<std::string> uniq(to_snapshot.begin(), to_snapshot.end());
     for (const auto& id : uniq) send_full_snapshot(id);
+    notify_devices_changed(device_count());
     return true;
 }
 

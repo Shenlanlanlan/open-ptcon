@@ -10,6 +10,7 @@ class WinStubPlatform final : public IPlatform {
 public:
     bool is_eucon_runtime_installed() const override { return false; }
     std::string eucon_runtime_expected_path() const override { return "C:\\Program Files\\Avid\\EuControl\\EuCon2.dll"; }
+    EuconPeerStatus detect_eucon_peers() const override { return {}; }
     std::optional<uint16_t> find_protools_eudof_port() const override { return std::nullopt; }
     MdnsHostInfo detect_mdns_host_info() const override { return {"_EuDOF-Windows._tcp", "00-00-00-00-00-00"}; }
     std::unique_ptr<MdnsRegistration> register_mdns_service(
