@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>open-ptcon 多设备协同与 Profile 管理</title>
+<title>open-ptcon 控台与设备管理</title>
 <style>
   :root {
     --bg: #13161b;
@@ -21,26 +21,26 @@
   }
   * { box-sizing: border-box; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", monospace;
-    background: var(--bg); color: var(--text); margin: 0; padding: 10px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text); margin: 0; padding: 12px;
   }
-  .wrap { max-width: 1040px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+  .wrap { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
   .topbar {
     display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
     background: var(--chassis); border: 1px solid var(--border);
-    border-radius: 7px; padding: 6px 10px; font-size: 12px;
+    border-radius: 8px; padding: 8px 12px; font-size: 12px;
   }
   .pill {
-    padding: 2px 8px; border-radius: 999px; background: var(--well);
-    border: 1px solid var(--border); font-size: 10.5px; color: var(--muted);
+    padding: 3px 9px; border-radius: 999px; background: var(--well);
+    border: 1px solid var(--border); font-size: 11px; color: var(--muted);
     white-space: nowrap;
   }
-  .pill.ok { color: var(--green); border-color: rgba(52,211,153,0.45); }
-  .pill.cyan { color: var(--cyan); border-color: rgba(56,189,248,0.45); }
-  .pill.amber { color: var(--amber); border-color: rgba(245,158,11,0.45); }
+  .pill.ok { color: var(--green); border-color: rgba(52,211,153,0.5); background: rgba(52,211,153,0.08); }
+  .pill.cyan { color: var(--cyan); border-color: rgba(56,189,248,0.5); background: rgba(56,189,248,0.08); }
+  .pill.amber { color: var(--amber); border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.08); }
   button, select, input {
     background: var(--btn); color: var(--text); border: 1px solid var(--border);
-    border-radius: 4px; padding: 4px 8px; font-size: 11px;
+    border-radius: 5px; padding: 5px 9px; font-size: 12px;
   }
   button { cursor: pointer; }
   button:hover { border-color: var(--cyan); }
@@ -50,171 +50,151 @@
 
   .card {
     background: var(--chassis); border: 1px solid var(--border);
-    border-radius: 8px; padding: 10px 12px;
+    border-radius: 8px; padding: 12px 14px;
   }
   .card-hdr {
     display: flex; justify-content: space-between; align-items: center;
-    margin-bottom: 8px; gap: 8px; flex-wrap: wrap;
+    margin-bottom: 10px; gap: 8px; flex-wrap: wrap;
   }
-  .card-hdr h2 { margin: 0; font-size: 13px; color: #f1f5f9; }
-  .hint { font-size: 11px; color: var(--muted); }
+  .card-hdr h2 { margin: 0; font-size: 14px; color: #f8fafc; }
+  .hint { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 
-  table { width: 100%; border-collapse: collapse; font-size: 11px; }
-  th, td {
-    text-align: left; padding: 6px 6px; border-bottom: 1px solid rgba(148,163,184,0.14);
-    vertical-align: middle;
+  .status-strip {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 7px; padding: 8px 12px; font-size: 12px;
   }
-  th { color: var(--muted); font-weight: 600; font-size: 10.5px; }
-  .num-in { width: 52px; }
-  .grp-in { width: 74px; }
+
+  /* Clear console cards */
+  .dev-list { display: flex; flex-direction: column; gap: 10px; }
+  .dev-card {
+    background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--cyan);
+    border-radius: 7px; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .dev-top {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+  }
+  .dev-id { font-weight: 700; font-size: 13px; color: #f8fafc; font-family: ui-monospace, monospace; }
+  .dev-controls {
+    display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); }
+  .grp-in { width: 88px; }
 
   .prof-grid {
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 8px;
   }
   .prof-item {
     background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
-    padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; font-size: 11px;
+    padding: 9px 11px; display: flex; flex-direction: column; gap: 5px; font-size: 11.5px;
   }
   .prof-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-  .prof-name { font-weight: 700; color: #f8fafc; font-size: 12px; }
-  .prof-desc { color: var(--muted); font-size: 10.5px; line-height: 1.4; }
+  .prof-name { font-weight: 700; color: #f8fafc; font-size: 12.5px; }
+  .prof-desc { color: var(--muted); font-size: 11px; line-height: 1.4; }
   .route-list {
     background: var(--well); border: 1px solid var(--border); border-radius: 4px;
-    padding: 5px 7px; max-height: 110px; overflow-y: auto;
+    padding: 6px 8px; max-height: 110px; overflow-y: auto;
     font-family: ui-monospace, monospace; font-size: 10px; color: #cbd5e1;
     display: none;
   }
   .route-list.open { display: block; }
 
-  .import-box { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 8px; }
   textarea {
-    width: 100%; min-height: 145px; background: var(--well); color: #dbeafe;
+    width: 100%; min-height: 135px; background: var(--well); color: #dbeafe;
     border: 1px solid var(--border); border-radius: 5px; padding: 8px;
-    font-family: ui-monospace, monospace; font-size: 11px; resize: vertical;
+    font-family: ui-monospace, monospace; font-size: 11px; resize: vertical; margin-top: 8px;
   }
   .toast {
-    display: none; padding: 6px 10px; border-radius: 5px; font-size: 11px;
+    display: none; padding: 7px 12px; border-radius: 6px; font-size: 12px;
   }
   .toast.ok { display: block; background: rgba(52,211,153,0.14); border: 1px solid var(--green); color: #a7f3d0; }
   .toast.err { display: block; background: rgba(248,113,113,0.14); border: 1px solid var(--red); color: #fecaca; }
+
+  details.adv {
+    background: var(--chassis); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 12px; font-size: 11.5px; color: var(--muted);
+  }
+  details.adv summary { cursor: pointer; color: #94a3b8; font-weight: 600; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="topbar">
-    <a href="/?id=mixer-1" target="_blank"><button>🎛️ 打开控台 #1 ↗</button></a>
-    <a href="/?id=mixer-2" target="_blank"><button>🎛️ 打开控台 #2 ↗</button></a>
+    <strong>open-ptcon 设备与控台管理</strong>
+    <a href="/?id=mixer-1" target="_blank"><button class="primary">🎛️ 打开虚拟控台 #1 ↗</button></a>
+    <a href="/?id=mixer-2" target="_blank"><button>🎛️ 打开虚拟控台 #2 ↗</button></a>
     <a href="/panner" target="_blank"><button>🎯 3D 声像器 ↗</button></a>
-    <strong>多设备协同 &amp; Profile 控制面</strong>
-    <span class="pill ok" id="diagPill">loading...</span>
-    <button onclick="refreshAll()" style="margin-left:auto">刷新全部</button>
+    <button onclick="refreshAll()" style="margin-left:auto">刷新</button>
+  </div>
+
+  <!-- Plain-language Studio Connection Bar -->
+  <div class="status-strip">
+    <span class="pill" id="stPt">Pro Tools: 检测中...</span>
+    <span class="pill" id="stS1">Avid S1 (EuControl): 检测中...</span>
+    <span class="pill cyan" id="stLan">LAN: -</span>
+    <span class="hint" id="stHint" style="margin-left:auto">检测到 Avid S1 时后台会自动防抢页，无需手动设置</span>
   </div>
 
   <div id="toast" class="toast"></div>
 
-  <!-- M4 Avid S1 / EuControl Coexistence Control Card -->
+  <!-- Connected Consoles -->
   <div class="card">
     <div class="card-hdr">
       <div>
-        <h2>Avid S1 / EuControl 同机共存护航（M4）</h2>
-        <div class="hint">与官方 EuControl / Avid S1 同机运行时自动让出 Pro Tools 窗口 Bank-Link（0x71）主控权，避免抢页，同时保持双向焦点跟随、推子、声像与电平表独立畅通</div>
+        <h2>已连接的控台（修改选项后立即自动生效）</h2>
+        <div class="hint">每台控台都有清晰的「当前生效状态」标签：可独立翻页、紧跟 Avid S1 一起翻页/微调，或多台拼成一台宽控台</div>
       </div>
-      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-        <span class="pill" id="coexPt">Pro Tools: -</span>
-        <span class="pill" id="coexEuc">EuControl: -</span>
-        <span class="pill" id="coexMc">MC_Client: -</span>
-        <span class="pill cyan" id="coexGuard">0x71 护航: -</span>
-      </div>
+      <span class="pill cyan" id="devCount">0 台在线</span>
     </div>
-    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11px">
-      <button id="cm_auto" onclick="setCoexMode('auto')">自动护航 (Auto)</button>
-      <button id="cm_coexist_passive" onclick="setCoexMode('coexist_passive')">S1 独立护航 (Passive)</button>
-      <button id="cm_coexist_link_s1" onclick="setCoexMode('coexist_link_s1')">🔗 尝试与 S1 双向联机 (LinkS1)</button>
-      <button id="cm_standalone" onclick="setCoexMode('standalone')">独立全控 (Standalone)</button>
-      <span class="hint" id="coexNode" style="margin-left:auto">Node ID: -</span>
-    </div>
-    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:10.5px">
-      <span class="pill cyan" id="coexLeftmost">0x71 PT/S1最左轨: -</span>
-      <span class="pill" id="coexAttn">0x4D Attention轨: -</span>
-      <span class="pill ok" id="coexFocus">0x7F 焦点轨: -</span>
-    </div>
-    <details style="margin-top:6px;font-size:11px;color:#cbd5e1">
-      <summary style="cursor:pointer;color:#38bdf8">📖 如何实测与 Avid S1 共存？（点击展开 4 步实操清单）</summary>
-      <ol style="margin:6px 0 2px 18px;line-height:1.6;color:#9fb0c7">
-        <li>保持 Pro Tools 和本后端同时运行，再打开官方 <code>EuControl.app</code> 让 Avid S1 亮屏上线——上方 <b>EuControl</b> 应变为「运行中」，<b>0x71 护航</b> 自动变为「已让权给 S1」。</li>
-        <li><b>测焦点同步</b>：在 Avid S1 实体控台上按不同轨道的 <code>SEL</code>，观察上方「S1/PT 当前焦点轨」和 <code>/panner</code> 声像器是否实时跟着切换。</li>
-        <li><b>测互不抢页</b>：在 <code>/?id=mixer-1</code> 网页控台点 <code>Bank Next</code> 翻页，确认 Avid S1 实体推子<b>不会被强行拉偏</b>；反过来在 S1 上翻页，确认网页控台不会掉线。</li>
-        <li><b>测双向联动</b>：拉动 Avid S1 第 1 路电动推子，看 <code>/?id=mixer-1</code> 同轨道推子是否实时跟着动；再拖网页推子，看 S1 电动推子是否平滑跟上。</li>
-      </ol>
-    </details>
+    <div class="dev-list" id="devList"></div>
   </div>
 
-  <!-- Connected Devices & Multi-Device Cooperation Modes -->
+  <!-- Installed Profiles & Plugin Importer -->
   <div class="card">
     <div class="card-hdr">
       <div>
-        <h2>已连接控台设备（实时切换协同模式与 Profile）</h2>
-        <div class="hint">支持：独立翻页 / 连体并机（多台拼成一台宽控台，按 Order 顺序首尾衔接）/ 镜像同页 / 跟随选中轨</div>
-      </div>
-      <span class="pill cyan" id="devCount">0 台设备</span>
-    </div>
-    <div style="overflow-x:auto">
-      <table>
-        <thead>
-          <tr>
-            <th>设备 ID</th>
-            <th>通道</th>
-            <th>当前轨段</th>
-            <th>绑定 Profile</th>
-            <th>协同模式</th>
-            <th>分组 / 序号</th>
-            <th>宽度</th>
-            <th>Link PT</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody id="devBody"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <!-- Installed Profiles -->
-  <div class="card">
-    <div class="card-hdr">
-      <div>
-        <h2>已安装设备 Profile（Tier-1 声明式映射包）</h2>
-        <div class="hint">无需重新编译，放入 <code>profiles/&lt;id&gt;/</code> 或在下方直接导入 JSON 即可接入第三方 / DIY OSC 控台</div>
+        <h2>设备映射 Profile（插件式接入手机 / DIY / 第三方控台）</h2>
+        <div class="hint">无需重新编译，支持导入 JSON 文件或放到 <code>profiles/&lt;id&gt;/</code> 目录即可识别新控台</div>
       </div>
       <div style="display:flex;gap:6px;align-items:center">
         <span class="pill amber" id="profCount">0 个 Profile</span>
-        <button onclick="reloadProfiles()">重新扫描 profiles/</button>
+        <button onclick="reloadProfiles()">重新扫描目录</button>
       </div>
     </div>
     <div class="prof-grid" id="profGrid"></div>
-  </div>
 
-  <!-- Plugin-style Profile Importer -->
-  <div class="card">
-    <div class="card-hdr">
-      <div>
-        <h2>导入新设备 Profile（插件式安装）</h2>
-        <div class="hint">支持单文件 JSON（含 <code>id</code>、<code>name</code>、<code>routes</code>）或 <code>{"manifest":{...},"mapping":{...}}</code> 打包格式</div>
-      </div>
-      <div style="display:flex;gap:6px;align-items:center">
+    <details style="margin-top:12px">
+      <summary style="cursor:pointer;font-size:12px;color:#38bdf8;font-weight:600">＋ 导入新的自定义设备 Profile (JSON)</summary>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
         <input type="file" id="jsonFile" accept=".json,application/json" onchange="loadFileIntoBox(this)" />
         <button onclick="fillSampleProfile()">填入 DIY 示例模板</button>
-        <button class="primary" onclick="importProfile()">验证并安装 Profile</button>
+        <button class="primary" onclick="importProfile()">验证并安装</button>
       </div>
-    </div>
-    <div class="import-box">
-      <textarea id="importJson" placeholder="在此粘贴设备 Profile JSON，或点击上方选择 .json 文件 / 填入示例模板..."></textarea>
-    </div>
+      <textarea id="importJson" placeholder="在此粘贴设备 Profile JSON，或点击上方选择 .json 文件..."></textarea>
+    </details>
   </div>
+
+  <!-- Collapsed Developer / Protocol Diagnostics (Zero clutter by default!) -->
+  <details class="adv">
+    <summary>🔧 高级协议诊断（EuControl 底层状态 / 0x71 / 0x4D / 0x7F）</summary>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
+      <span class="pill" id="advNode">Node: -</span>
+      <span class="pill" id="adv71">0x71 最左轨: -</span>
+      <span class="pill" id="adv4d">0x4D Attention: -</span>
+      <span class="pill" id="adv7f">0x7F 焦点轨: -</span>
+      <span class="pill" id="advGuard">0x71 写入策略: -</span>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px">
+      <span>底层 0x71 写入策略（正常保持「自动」即可）：</span>
+      <button id="cm_auto" onclick="setCoexMode('auto')">自动 (推荐)</button>
+      <button id="cm_coexist_passive" onclick="setCoexMode('coexist_passive')">始终让权给 S1</button>
+      <button id="cm_standalone" onclick="setCoexMode('standalone')">强制允许写入 PT</button>
+    </div>
+  </details>
 </div>
 
 <script>
-// Frontend-Backend decoupled API configuration:
-// External desktop consoles (Tauri / Electron / SwiftUI / Vite) can open this page with ?api=http://127.0.0.1:8080
 const API_BASE = (new URLSearchParams(location.search).get('api') || window.OPEN_PTCON_API || '').replace(/\/+$/, '');
 const apiUrl = (path) => `${API_BASE}${path}`;
 const wsUrl = () => {
@@ -224,6 +204,7 @@ const wsUrl = () => {
 
 let profiles = [];
 let devices = [];
+let lastCoex = {};
 
 function showToast(ok, msg) {
   const el = document.getElementById('toast');
@@ -231,42 +212,66 @@ function showToast(ok, msg) {
   el.textContent = (ok ? '✓ ' : '✗ ') + msg;
 }
 
-async function fetchDiag() {
-  try {
-    const r = await fetch(apiUrl('/api/v1/diagnostics'));
-    const j = await r.json();
-    document.getElementById('diagPill').textContent =
-      `LAN ${j.lan_ip} | ${j.host_state} | ${j.dry_run ? 'DRY-RUN' : 'LIVE PT'}`;
-  } catch (_) {}
+function describeActiveMode(d) {
+  const s = d.bank_offset + 1;
+  const e = d.bank_offset + d.bank_size;
+  if (d.follow_mode === 'link_s1') {
+    const off = d.s1_track_offset ?? 8;
+    const pos = off === 0 ? '与 Avid S1 同页' : (off > 0 ? `紧贴 Avid S1 右侧 (+${off}轨)` : `在 Avid S1 左侧 (${off}轨)`);
+    return `当前生效：跟着 Avid S1 · ${pos} → 轨 #${s}–${e}`;
+  }
+  if (d.follow_mode === 'linked') {
+    return `当前生效：多台连体 [${d.bank_group || 'main'} · 第 ${d.group_order + 1} 块] → 轨 #${s}–${e}`;
+  }
+  if (d.follow_mode === 'mirror') {
+    return `当前生效：镜像同页 [${d.bank_group || 'main'}] → 轨 #${s}–${e}`;
+  }
+  if (d.follow_mode === 'follow') {
+    return `当前生效：自动跟随选中轨 → 轨 #${s}–${e}`;
+  }
+  return `当前生效：独立翻页 → 轨 #${s}–${e}`;
 }
 
-async function loadCoexistence() {
+async function fetchStatus() {
   try {
-    const r = await fetch(apiUrl('/api/v1/coexistence'));
-    const j = await r.json();
-    const setP = (id, lbl, on, onCls = 'ok') => {
-      const el = document.getElementById(id);
-      el.textContent = `${lbl}: ${on ? '运行中' : '未启动'}`;
-      el.className = on ? `pill ${onCls}` : 'pill';
-    };
-    setP('coexPt', 'Pro Tools', !!j.protools_running, 'ok');
-    setP('coexEuc', 'EuControl', !!j.eucontrol_running, 'amber');
-    setP('coexMc', 'MC_Client', !!j.mc_client_running, 'cyan');
-    const g = document.getElementById('coexGuard');
-    g.textContent = j.bank_link_write_suppressed ? '0x71 护航: 已让权给 S1' : '0x71 护航: 本机直控';
-    g.className = j.bank_link_write_suppressed ? 'pill amber' : 'pill ok';
-    document.getElementById('coexNode').textContent =
-      `Node: 0x${(j.our_node_id || 0).toString(16).toUpperCase()}${j.our_mdns_service ? ' · ' + j.our_mdns_service : ''}`;
-    document.getElementById('coexLeftmost').textContent =
-      j.daw_leftmost_track_idx >= 0 ? `0x71 PT/S1最左轨: #${j.daw_leftmost_track_idx + 1} ${j.daw_leftmost_track_name || ''}` : '0x71 PT/S1最左轨: 未检测到';
-    document.getElementById('coexAttn').textContent =
-      j.daw_attention_track_idx >= 0 ? `0x4D Attention轨: #${j.daw_attention_track_idx + 1} ${j.daw_attention_track_name || ''}` : '0x4D Attention轨: -';
-    if (j.daw_focus_track_idx >= 0) {
-      document.getElementById('coexFocus').textContent = `0x7F 焦点轨: #${j.daw_focus_track_idx + 1} ${j.daw_focus_track_name || ''}`;
+    const [dr, cr] = await Promise.all([
+      fetch(apiUrl('/api/v1/diagnostics')),
+      fetch(apiUrl('/api/v1/coexistence'))
+    ]);
+    const d = await dr.json();
+    const c = await cr.json();
+    lastCoex = c;
+
+    const ptEl = document.getElementById('stPt');
+    ptEl.textContent = d.dry_run
+      ? `模拟模式 (${d.track_count} 轨)`
+      : (d.host_state === 'READY' ? `Pro Tools: 已连接 (${d.track_count} 轨)` : `Pro Tools: ${d.host_state}`);
+    ptEl.className = (d.host_state === 'READY') ? 'pill ok' : 'pill amber';
+
+    const s1El = document.getElementById('stS1');
+    if (c.eucontrol_running) {
+      const lm = c.daw_leftmost_track_idx >= 0 ? ` · 当前最左轨 #${c.daw_leftmost_track_idx + 1} ${c.daw_leftmost_track_name || ''}` : '';
+      s1El.textContent = `Avid S1 (EuControl): 在线${lm}`;
+      s1El.className = 'pill ok';
+    } else {
+      s1El.textContent = 'Avid S1 (EuControl): 未启动';
+      s1El.className = 'pill';
     }
-    ['auto', 'coexist_passive', 'coexist_link_s1', 'standalone'].forEach((m) => {
+    document.getElementById('stLan').textContent = `手机 OSC 地址: ${d.lan_ip}:9000`;
+
+    // Advanced drawer
+    document.getElementById('advNode').textContent = `Node: 0x${(c.our_node_id || 0).toString(16).toUpperCase()}`;
+    document.getElementById('adv71').textContent =
+      c.daw_leftmost_track_idx >= 0 ? `0x71 最左轨: #${c.daw_leftmost_track_idx + 1} ${c.daw_leftmost_track_name || ''}` : '0x71 最左轨: -';
+    document.getElementById('adv4d').textContent =
+      c.daw_attention_track_idx >= 0 ? `0x4D Attention: #${c.daw_attention_track_idx + 1} ${c.daw_attention_track_name || ''}` : '0x4D Attention: -';
+    document.getElementById('adv7f').textContent =
+      c.daw_focus_track_idx >= 0 ? `0x7F 焦点轨: #${c.daw_focus_track_idx + 1} ${c.daw_focus_track_name || ''}` : '0x7F 焦点轨: -';
+    document.getElementById('advGuard').textContent =
+      c.bank_link_write_suppressed ? '0x71 写入策略: 自动让权给 S1' : '0x71 写入策略: 直写 Pro Tools';
+    ['auto', 'coexist_passive', 'standalone'].forEach((m) => {
       const b = document.getElementById(`cm_${m}`);
-      if (b) b.className = (j.mode === m) ? 'primary' : '';
+      if (b) b.className = (c.mode === m) ? 'primary' : '';
     });
   } catch (_) {}
 }
@@ -279,8 +284,8 @@ async function setCoexMode(mode) {
   });
   const j = await r.json();
   if (j.ok) {
-    showToast(true, `共存模式已切换为 ${j.mode}（0x71 让权=${j.bank_link_write_suppressed ? '开启' : '关闭'}）`);
-    await loadCoexistence();
+    showToast(true, `底层 0x71 策略已切换为 ${j.mode}`);
+    await fetchStatus();
   }
 }
 
@@ -302,18 +307,11 @@ async function loadProfiles() {
     div.innerHTML = `
       <div class="prof-top">
         <span class="prof-name">${p.name}</span>
-        <span class="pill ${p.builtin ? 'cyan' : 'ok'}">${p.id} v${p.version}</span>
+        <span class="pill ${p.builtin ? 'cyan' : 'ok'}">${p.id}</span>
       </div>
-      <div class="prof-desc">${p.description || '无描述'}</div>
-      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:10px;color:#94a3b8">
-        <span>作者: ${p.author || '-'}</span>
-        <span>·</span>
-        <span>默认宽度: ${p.default_bank_size} 轨</span>
-        <span>·</span>
-        <span>路由: ${p.route_count} 条</span>
-      </div>
-      <div style="display:flex;gap:6px;margin-top:2px">
-        <button onclick="this.parentElement.nextElementSibling.classList.toggle('open')">查看路由映射</button>
+      <div class="prof-desc">${p.description || '内置默认双向 OSC 映射'}</div>
+      <div style="display:flex;gap:6px;margin-top:2px;align-items:center">
+        <button onclick="this.parentElement.nextElementSibling.classList.toggle('open')">查看 ${p.route_count} 条映射</button>
         ${p.builtin ? '' : `<button class="danger" onclick="deleteProfile('${p.id}')">卸载</button>`}
       </div>
       <pre class="route-list">${routesTxt || '(使用内置全量默认 OSC 路由)'}</pre>
@@ -326,67 +324,117 @@ async function loadDevices() {
   const r = await fetch(apiUrl('/api/v1/devices'));
   const j = await r.json();
   devices = j.devices || [];
-  document.getElementById('devCount').textContent = `${devices.length} 台设备`;
-  const tbody = document.getElementById('devBody');
-  tbody.innerHTML = '';
+  document.getElementById('devCount').textContent = `${devices.length} 台在线`;
+  const list = document.getElementById('devList');
+  list.innerHTML = '';
 
   if (!devices.length) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td colspan="9" style="color:#8a97aa;text-align:center;padding:14px">
-      当前无已连接控台（打开 <a href="/" style="color:#38bdf8">调音台网页</a> 或手机 OSC 发送 /sync 即可自动上线）
-    </td>`;
-    tbody.appendChild(tr);
+    list.innerHTML = `<div style="color:#8a97aa;text-align:center;padding:18px;font-size:12px">
+      当前还没有在线控台 — 点击顶部「打开虚拟控台 #1」或用手机 OSC 发送 <code>/sync</code> 即可上线
+    </div>`;
     return;
   }
 
   devices.forEach((d, idx) => {
-    const tr = document.createElement('tr');
-    const startTrk = d.bank_offset + 1;
-    const endTrk = d.bank_offset + d.bank_size;
+    const card = document.createElement('div');
+    card.className = 'dev-card';
+    const trLabel = d.transport === 'web_ws' ? '网页虚拟控台' : 'OSC 硬件/手机';
     const profOpts = profiles.map((p) =>
-      `<option value="${p.id}" ${p.id === d.profile_id ? 'selected' : ''}>${p.id} (${p.name})</option>`
+      `<option value="${p.id}" ${p.id === d.profile_id ? 'selected' : ''}>${p.name} (${p.id})</option>`
     ).join('');
 
-    tr.innerHTML = `
-      <td><code>${d.device_id}</code></td>
-      <td><span class="pill">${d.transport}</span></td>
-      <td><span class="pill cyan">#${startTrk}–${endTrk}</span></td>
-      <td><select id="dp_${idx}">${profOpts}</select></td>
-      <td>
-        <select id="dm_${idx}">
-          <option value="independent" ${d.follow_mode === 'independent' ? 'selected' : ''}>独立 (Independent)</option>
-          <option value="linked" ${d.follow_mode === 'linked' ? 'selected' : ''}>连体并机 (LinkedBank)</option>
-          <option value="link_s1" ${d.follow_mode === 'link_s1' ? 'selected' : ''}>🔗 跟随 S1 联机 (LinkS1)</option>
-          <option value="mirror" ${d.follow_mode === 'mirror' ? 'selected' : ''}>镜像同页 (Mirror)</option>
-          <option value="follow" ${d.follow_mode === 'follow' ? 'selected' : ''}>跟随选中 (Follow)</option>
-        </select>
-      </td>
-      <td>
-        <input class="grp-in" id="dg_${idx}" value="${d.bank_group || 'main'}" title="协同分组名" />
-        <input class="num-in" type="number" id="do_${idx}" value="${d.group_order}" title="连体顺序 (0=左)" />
-        <input class="num-in" type="number" id="ds1_${idx}" value="${d.s1_track_offset ?? 8}" title="相对 S1 最左轨偏移（+8=拼S1右侧，0=与S1同页）" />
-      </td>
-      <td><input class="num-in" type="number" min="1" max="32" id="dw_${idx}" value="${d.bank_size}" /></td>
-      <td><input type="checkbox" id="dl_${idx}" ${d.bank_link_pt ? 'checked' : ''} /></td>
-      <td><button class="primary" onclick="applyDevice(${idx})">应用</button></td>
+    // Build ONLY the context-relevant sub-parameter for the currently selected mode!
+    let extraHtml = '';
+    if (d.follow_mode === 'link_s1') {
+      const off = d.s1_track_offset ?? 8;
+      const presets = [
+        [8, '紧贴 1 台 S1 右侧 (+8 轨)'],
+        [16, '紧贴 2 台 S1 右侧 (+16 轨)'],
+        [0, '与 S1 看同一页 (+0 轨)'],
+        [-8, '在 S1 左侧 (-8 轨)']
+      ];
+      const hasPreset = presets.some(([v]) => v === off);
+      extraHtml = `
+        <div class="field">
+          <label>相对 Avid S1 的位置</label>
+          <select id="ds1_${idx}" onchange="applyDevice(${idx})">
+            ${presets.map(([v, lbl]) => `<option value="${v}" ${v === off ? 'selected' : ''}>${lbl}</option>`).join('')}
+            ${hasPreset ? '' : `<option value="${off}" selected>自定义偏移 (${off > 0 ? '+' : ''}${off} 轨)</option>`}
+          </select>
+        </div>`;
+    } else if (d.follow_mode === 'linked') {
+      extraHtml = `
+        <div class="field">
+          <label>拼接顺序（从左到右）</label>
+          <select id="do_${idx}" onchange="applyDevice(${idx})">
+            ${[0, 1, 2, 3].map((o) => `<option value="${o}" ${d.group_order === o ? 'selected' : ''}>第 ${o + 1} 块${o === 0 ? '（最左）' : ''}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label>连体组名</label>
+          <input class="grp-in" id="dg_${idx}" value="${d.bank_group || 'main'}" onchange="applyDevice(${idx})" />
+        </div>`;
+    } else if (d.follow_mode === 'mirror') {
+      extraHtml = `
+        <div class="field">
+          <label>镜像组名（同组同步）</label>
+          <input class="grp-in" id="dg_${idx}" value="${d.bank_group || 'main'}" onchange="applyDevice(${idx})" />
+        </div>`;
+    }
+
+    card.innerHTML = `
+      <div class="dev-top">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="dev-id">🎛️ ${d.device_id}</span>
+          <span class="pill">${trLabel}</span>
+        </div>
+        <span class="pill ok" style="font-weight:600">${describeActiveMode(d)}</span>
+      </div>
+      <div class="dev-controls">
+        <div class="field">
+          <label>翻页协同方式</label>
+          <select id="dm_${idx}" onchange="applyDevice(${idx})">
+            <option value="independent" ${d.follow_mode === 'independent' ? 'selected' : ''}>独立翻页（互不干扰）</option>
+            <option value="link_s1" ${d.follow_mode === 'link_s1' ? 'selected' : ''}>跟着 Avid S1 联动（S1 翻页/微调自动跟随）</option>
+            <option value="linked" ${d.follow_mode === 'linked' ? 'selected' : ''}>多台拼成一台大控台（连体翻页）</option>
+            <option value="mirror" ${d.follow_mode === 'mirror' ? 'selected' : ''}>多台看同一页（镜像）</option>
+            <option value="follow" ${d.follow_mode === 'follow' ? 'selected' : ''}>自动跟随 Pro Tools 选中轨</option>
+          </select>
+        </div>
+        ${extraHtml}
+        <div class="field">
+          <label>推子宽度</label>
+          <select id="dw_${idx}" onchange="applyDevice(${idx})">
+            ${[4, 8, 16].map((w) => `<option value="${w}" ${d.bank_size === w ? 'selected' : ''}>${w} 轨</option>`).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label>设备映射 Profile</label>
+          <select id="dp_${idx}" onchange="applyDevice(${idx})">${profOpts}</select>
+        </div>
+      </div>
     `;
-    tbody.appendChild(tr);
+    list.appendChild(card);
   });
 }
 
 async function applyDevice(idx) {
   const d = devices[idx];
   if (!d) return;
+  const mode = document.getElementById(`dm_${idx}`).value;
   const payload = {
     device_id: d.device_id,
-    profile_id: document.getElementById(`dp_${idx}`).value,
-    follow_mode: document.getElementById(`dm_${idx}`).value,
-    bank_group: document.getElementById(`dg_${idx}`).value.trim() || 'main',
-    group_order: parseInt(document.getElementById(`do_${idx}`).value, 10) || 0,
-    s1_track_offset: parseInt(document.getElementById(`ds1_${idx}`).value, 10),
+    follow_mode: mode,
     bank_size: parseInt(document.getElementById(`dw_${idx}`).value, 10) || 8,
-    bank_link_pt: document.getElementById(`dl_${idx}`).checked
+    profile_id: document.getElementById(`dp_${idx}`).value
   };
+  const s1El = document.getElementById(`ds1_${idx}`);
+  if (s1El) payload.s1_track_offset = parseInt(s1El.value, 10);
+  const ordEl = document.getElementById(`do_${idx}`);
+  if (ordEl) payload.group_order = parseInt(ordEl.value, 10) || 0;
+  const grpEl = document.getElementById(`dg_${idx}`);
+  if (grpEl) payload.bank_group = grpEl.value.trim() || 'main';
+
   const r = await fetch(apiUrl('/api/v1/device/config'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -394,29 +442,25 @@ async function applyDevice(idx) {
   });
   const j = await r.json();
   if (j.ok) {
-    showToast(true, `已更新 ${d.device_id}：模式=${j.device.follow_mode}，Profile=${j.device.profile_id}，轨段=#${j.device.bank_offset + 1}–${j.device.bank_offset + j.device.bank_size}`);
+    showToast(true, `${d.device_id} 设置已自动生效！`);
     await loadDevices();
   } else {
-    showToast(false, `更新失败：${j.error || 'unknown'}`);
+    showToast(false, `设置失败：${j.error || 'unknown'}`);
   }
 }
 
 async function reloadProfiles() {
   const r = await fetch(apiUrl('/api/v1/profiles/reload'), { method: 'POST' });
   const j = await r.json();
-  showToast(true, `重新扫描 profiles/ 完成，当前共 ${j.count} 个 Profile`);
+  showToast(true, `已重新扫描 profiles/，共 ${j.count} 个 Profile`);
   await refreshAll();
 }
 
 async function deleteProfile(id) {
   const r = await fetch(apiUrl(`/api/v1/profiles/delete?id=${encodeURIComponent(id)}`), { method: 'POST' });
   const j = await r.json();
-  if (j.ok) {
-    showToast(true, `已卸载 Profile: ${id}`);
-    await refreshAll();
-  } else {
-    showToast(false, `卸载失败: ${j.error || 'unknown'}`);
-  }
+  if (j.ok) { showToast(true, `已卸载 Profile: ${id}`); await refreshAll(); }
+  else { showToast(false, `卸载失败: ${j.error || 'unknown'}`); }
 }
 
 function loadFileIntoBox(input) {
@@ -437,10 +481,7 @@ function fillSampleProfile() {
     description: "Custom 4-channel ESP32 motorized fader box with hardware Undo button",
     transport: "osc_udp",
     fallback_default_osc: true,
-    settings: [
-      { key: "bank_size", label: "Strip Width", type: "int", default: 4, min: 1, max: 16 },
-      { key: "meter_fps", label: "Meter Max FPS", type: "int", default: 25, min: 0, max: 60 }
-    ],
+    settings: [{ key: "bank_size", label: "Strip Width", type: "int", default: 4, min: 1, max: 16 }],
     routes: [
       { osc: "/fader/{n}", action: "Fader", dir: "both", scale_min: 0.0, scale_max: 1.0 },
       { osc: "/touch/{n}", action: "FaderTouch", dir: "tx" },
@@ -465,7 +506,7 @@ async function importProfile() {
   });
   const j = await r.json();
   if (j.ok) {
-    showToast(true, `安装成功！Profile "${j.profile_id}"（${j.route_count} 条路由）已保存到 profiles/${j.profile_id}/ 并立即生效`);
+    showToast(true, `安装成功！"${j.profile_id}" 已保存并立即生效`);
     await refreshAll();
   } else {
     showToast(false, `导入失败：${j.error || 'invalid JSON'}`);
@@ -473,13 +514,11 @@ async function importProfile() {
 }
 
 async function refreshAll() {
-  await fetchDiag();
-  await loadCoexistence();
+  await fetchStatus();
   await loadProfiles();
   await loadDevices();
 }
 
-// Subscribe to real-time Control Plane WebSocket push events (zero polling required!)
 function connectControlEvents() {
   try {
     const ws = new WebSocket(wsUrl());
@@ -488,12 +527,7 @@ function connectControlEvents() {
         const m = JSON.parse(ev.data);
         if (m.addr === '/bridge/devices_changed') loadDevices();
         else if (m.addr === '/bridge/profiles_changed') { loadProfiles(); loadDevices(); }
-        else if (m.addr === '/bridge/coexistence_changed') loadCoexistence();
-        else if (m.addr === '/panner/focus' && m.args && m.args.length >= 1) {
-          const fIdx = Number(m.args[0]) + 1;
-          const fName = m.args[1] || '';
-          document.getElementById('coexFocus').textContent = `S1/PT 当前焦点轨: #${fIdx} ${fName}`;
-        }
+        else if (m.addr === '/bridge/coexistence_changed') fetchStatus();
       } catch (_) {}
     };
     ws.onclose = () => setTimeout(connectControlEvents, 2000);
@@ -502,7 +536,7 @@ function connectControlEvents() {
 
 refreshAll();
 connectControlEvents();
-setInterval(() => { fetchDiag(); loadCoexistence(); }, 1000);
+setInterval(fetchStatus, 1200);
 </script>
 </body>
 </html>

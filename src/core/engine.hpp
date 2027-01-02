@@ -114,6 +114,7 @@ public:
 
     virtual bool acquire_strip(const TrackKey& track, const std::string& consumer_id) = 0;
     virtual bool release_strip(const TrackKey& track, const std::string& consumer_id) = 0;
+    virtual void refresh_strip_values(const TrackKey& track) { (void)track; }
     virtual void notify_bank_leftmost(const TrackKey& leftmost_track, uint32_t bank_width) = 0;
 
     virtual bool begin_fader_touch(const std::string& device_id, uint64_t gesture_id,
@@ -231,6 +232,7 @@ public:
 
     bool acquire_strip(const TrackKey& track, const std::string& consumer_id) override;
     bool release_strip(const TrackKey& track, const std::string& consumer_id) override;
+    void refresh_strip_values(const TrackKey& track) override;
     void notify_bank_leftmost(const TrackKey& leftmost_track, uint32_t bank_width) override;
 
     bool begin_fader_touch(const std::string& device_id, uint64_t gesture_id,

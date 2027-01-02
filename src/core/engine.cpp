@@ -784,8 +784,42 @@ bool EuDOFEngine::refresh_tracks_live() {
         }
     }
 
-    // Populate initial live fader & switch LED states via cold-read 0x002F + RAII 0x0088 unbind
+    // Populate initial live fader & switch LED states via cold-read 0x002F + RAII 0x0088 unbind.
+    // Wait briefly for Pro Tools to deliver the 1024-entry Volume 0x0007 Value Table BEFORE reading
+    // Track #1..#8 — otherwise Track #1..#8 could run while vol_table_guid_ is still empty!
     auto updated = topology_.tracks_snapshot();
+    if (!updated.empty()) {
+        bool have_vtable = false;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            have_vtable = !vol_table_guid_.empty();
+        }
+        if (!have_vtable) {
+            // Trigger one 0x002F bind on Track 0's fader so Pro Tools pushes the 1024-entry 0x0007 table immediately.
+            if (auto ctrl0 = resolve_track_control(updated[0].key, wire::P23_VOLUME_FADER, wire::PT_ROLE_FADER); ctrl0.has_value()) {
+                if (auto sl = allocator_.allocate(2, SlotPoolKind::EphemeralTemp); sl.has_value()) {
+                    ScopedTempSlot guard(allocator_, *sl, 2);
+                    topology_.register_known_aux_range(*sl, 2);
+                    (void)rpc_call(wire::build_bind_control_002f(
+                                       pt_node_id_, ctrl0->handle_id, ctrl0->handle_gen,
+                                       our_node_id_, 2, wire::P23_VOLUME_FADER, *sl),
+                                   wire::IFACE_ENGINE, 0x002F);
+                    std::string uerr;
+                    if (!wire_send_tcp(wire::build_unbind_control_0088(
+                                           pt_node_id_, ctrl0->handle_id, ctrl0->handle_gen, our_node_id_, *sl), uerr)) {
+                        guard.mark_unsafe();
+                    }
+                }
+            }
+            for (int w = 0; w < 25 && running_.load(); ++w) {
+                {
+                    std::lock_guard<std::mutex> lk(tables_mu_);
+                    if (!vol_table_guid_.empty()) { have_vtable = true; break; }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+    }
     for (auto& t : updated) {
         auto rb = read_fader_live_002f(t.key);
         if (rb.ok) {
@@ -831,13 +865,6 @@ LiveFaderReadback EuDOFEngine::read_fader_live_002f(const TrackKey& track) {
         return out;
     }
 
-    std::string vguid;
-    {
-        std::lock_guard<std::mutex> lk(tables_mu_);
-        vguid = vol_table_guid_;
-    }
-    if (vguid.empty()) return out;
-
     auto ctrl = resolve_track_control(track, wire::P23_VOLUME_FADER, wire::PT_ROLE_FADER);
     if (!ctrl.has_value()) return out;
 
@@ -856,6 +883,17 @@ LiveFaderReadback EuDOFEngine::read_fader_live_002f(const TrackKey& track) {
         guard.mark_unsafe();
     }
     if (!r2f.has_value()) return out;
+
+    std::string vguid;
+    for (int w = 0; w < 10; ++w) {
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            vguid = vol_table_guid_;
+        }
+        if (!vguid.empty()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (vguid.empty()) return out;
 
     auto parsed = wire::decode_fader_002f_reply(r2f->payload, vguid);
     if (!parsed.has_value()) return out;
@@ -1306,6 +1344,23 @@ bool EuDOFEngine::acquire_strip(const TrackKey& track, const std::string& consum
         }
     }
     return true;
+}
+
+void EuDOFEngine::refresh_strip_values(const TrackKey& track) {
+    if (dry_run_) return;
+    auto rb = read_fader_live_002f(track);
+    if (rb.ok) {
+        topology_.update_track_live_fader(track, static_cast<float>(rb.index) / 1023.0f, rb.label);
+    }
+    if (auto solo_st = read_strip_led_live_002f(track, wire::PT_ROLE_SOLO); solo_st.has_value()) {
+        topology_.update_track_live_switch(track, "solo", *solo_st);
+    }
+    if (auto sel_st = read_strip_led_live_002f(track, wire::PT_ROLE_SELECT); sel_st.has_value()) {
+        topology_.update_track_live_switch(track, "select", *sel_st);
+    }
+    if (auto rec_st = read_strip_led_live_002f(track, wire::PT_ROLE_RECORD_LED); rec_st.has_value()) {
+        topology_.update_track_live_switch(track, "rec", *rec_st);
+    }
 }
 
 bool EuDOFEngine::release_strip(const TrackKey& track, const std::string& consumer_id) {

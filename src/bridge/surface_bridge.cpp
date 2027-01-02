@@ -284,6 +284,21 @@ bool SurfaceBridge::handle_device_action(const BridgeAction& action) {
     if (action.source != ActionSource::DeviceInput) return false;
 
     if (action.param == ControlParam::RequestSync) {
+        std::vector<core::TrackKey> visible_tracks;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = devices_.find(action.device_id);
+            if (it != devices_.end()) {
+                auto trks = engine_.tracks();
+                for (uint32_t i = 0; i < it->second.cfg.bank_size; ++i) {
+                    uint32_t idx = it->second.cfg.bank_offset + i;
+                    if (idx < trks.size()) visible_tracks.push_back(trks[idx].key);
+                }
+            }
+        }
+        for (const auto& tk : visible_tracks) {
+            engine_.refresh_strip_values(tk);
+        }
         send_full_snapshot(action.device_id);
         return true;
     }
