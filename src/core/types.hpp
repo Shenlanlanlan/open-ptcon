@@ -79,6 +79,7 @@ struct TrackSnapshot {
     bool solo{false};
     bool selected{false};
     bool rec_arm{false};
+    bool input_monitor{false};
     std::string automation_mode;
 };
 

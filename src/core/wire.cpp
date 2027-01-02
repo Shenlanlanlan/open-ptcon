@@ -1349,4 +1349,20 @@ std::optional<Feedback0046> parse_feedback_0046(const std::vector<uint8_t>& pay)
     return fb;
 }
 
+std::optional<ColorEvent007D> parse_color_007d(const std::vector<uint8_t>& pay) {
+    if (pay.size() != 116) return std::nullopt;
+    ColorEvent007D ev;
+    ev.slot = read_u32_be(pay.data() + 1 * 4);
+    ev.attr = read_u32_be(pay.data() + 15 * 4);
+    ev.argb = read_u32_be(pay.data() + 16 * 4);
+    ev.track_hid = read_u32_be(pay.data() + 17 * 4);
+    return ev;
+}
+
+std::string argb_to_hex_color(uint32_t argb) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "#%06x", static_cast<unsigned>(argb & 0xFFFFFFu));
+    return buf;
+}
+
 }  // namespace opendof::core::wire

@@ -46,6 +46,7 @@ constexpr uint32_t PT_ROLE_AUTO_MODE = 19;
 
 constexpr uint32_t P23_TRACK_NAME = 1;
 constexpr uint32_t P23_VOLUME_FADER = 6;
+constexpr uint32_t P23_INPUT_MONITOR = 7;
 constexpr uint32_t P23_SOLO = 9;
 constexpr uint32_t P23_SELECT = 10;
 constexpr uint32_t P23_FUNCTION_ROUTER = 21;
@@ -323,5 +324,14 @@ struct Feedback0046 {
     uint32_t w17{0};
 };
 std::optional<Feedback0046> parse_feedback_0046(const std::vector<uint8_t>& pay);
+
+struct ColorEvent007D {
+    uint32_t slot{0};
+    uint32_t attr{0};
+    uint32_t argb{0};
+    uint32_t track_hid{0};
+};
+std::optional<ColorEvent007D> parse_color_007d(const std::vector<uint8_t>& pay);
+std::string argb_to_hex_color(uint32_t argb);
 
 }  // namespace opendof::core::wire

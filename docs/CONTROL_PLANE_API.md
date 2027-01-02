@@ -19,7 +19,8 @@
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/info` | Service metadata, `api_version`, `headless` flag, `native_client_ready`, and endpoint directory |
-| `GET` | `/api/v1/diagnostics` | Live engine health (`host_state`, `conn_epoch`, `session_instance_id`, `topology_rev`, `unsafe_slots`, `eucontrol_running`, `coexistence_mode`, etc.) |
+| `GET` | `/api/v1/diagnostics` | Live engine health (`host_state`, `conn_epoch`, `session_instance_id`, `topology_rev`, `unsafe_slots`, `eucontrol_running`, `coexistence_mode`, plus P1-3 `metrics` with `action_to_host_confirm_ms` & `host_auto_to_device_rx_ms` p50/p95/max) |
+| `GET/POST` | `/api/v1/attention` | Read, set (`{"track_index": N}`), or clear (`{"clear": true}`) Pro Tools Attention track (`0x4D`) |
 | `GET` | `/api/v1/coexistence` | M4 Avid S1 / EuControl coexistence status (`mode`, `protools_running`, `eucontrol_running`, `mc_client_running`, `bank_link_write_suppressed`, `our_node_id`, `our_mdns_service`, `daw_leftmost_track_*`, `daw_focus_track_*`) |
 | `POST` | `/api/v1/coexistence` | Switch coexistence mode: `{"mode": "auto" \| "coexist_passive" \| "coexist_link_s1" \| "standalone"}` |
 | `GET` | `/api/v1/midi/ports` | List all OS MIDI ports (CoreMIDI / WinMM) with attached status, `device_id`, `profile_id`, `group_order`, `is_extender`, `is_virtual` |
@@ -33,7 +34,7 @@
 | `POST` | `/api/v1/profiles/import` | Validate & install a single-file or `{"manifest","mapping"}` JSON profile bundle to `profiles/<id>/` |
 | `POST` | `/api/v1/profiles/reload` | Rescan `profiles/` directory on disk |
 | `POST` | `/api/v1/profiles/delete` | Uninstall a non-builtin profile (`{"id": "..."}` or `?id=...`) |
-| `GET` | `/api/v1/tracks` | Live Pro Tools tracks in visual Mix/Edit order (`index`, `name`, `guid`, `channel_format`, `output_routing`, `has_panner_2d`, `fader_norm`, `mute`, `solo`, `selected`, `rec_arm`) |
+| `GET` | `/api/v1/tracks` | Live Pro Tools tracks in visual Mix/Edit order (`index`, `name`, `guid`, `channel_format`, `output_routing`, `has_panner_2d`, `fader_norm`, `mute`, `solo`, `selected`, `rec_arm`, `input_monitor`) |
 | `GET` | `/api/v1/track/{idx}/pan` | Read all Mode-5 Surround/Atmos panner parameters with live `TSIL` + `0x002F` values |
 | `GET` | `/api/v1/track/{idx}/plugins` | List mounted AAX plugins on slots A–J |
 | `GET` | `/api/v1/track/{idx}/sends` | List active Sends A–J |

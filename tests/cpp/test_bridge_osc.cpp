@@ -152,6 +152,90 @@ int main() {
         EXPECT_EQ(engine.set_pan_param_value(st_obj, "Left Front Divergence", 40, true, false).status, "blocked_by_size");
         EXPECT_TRUE(engine.set_pan_param_value(st_obj, "Right Front Divergence", 40, true, false).ok);
 
+        // 5. Core completeness tests: InputMonitor, SetValue vs Toggle switch, AttentionTrack (0x4D),
+        //    0x007D live track color callback, 0x008C transport clock -> Play LED, & P1-3 latency metrics!
+        {
+            bridge::SurfaceBridge sb(engine);
+            std::vector<bridge::BridgeAction> dev_rx;
+            bridge::DeviceViewConfig cfg;
+            cfg.device_id = "dev_core_full";
+            cfg.bank_size = 8;
+            sb.register_device(cfg, [&](const bridge::BridgeAction& a) { dev_rx.push_back(a); });
+            sb.flush_egress();
+            dev_rx.clear();
+
+            // 5a. Input Monitor OSC -> Bridge -> Engine -> HostFeedback
+            auto im_act = adapters::osc_to_bridge_action({"/strip/1/input_mon", {1}}, "dev_core_full");
+            EXPECT_TRUE(im_act.has_value());
+            EXPECT_TRUE(sb.handle_device_action(*im_act));
+            EXPECT_TRUE(engine.tracks()[0].input_monitor);
+            sb.flush_egress();
+            bool saw_im_fb = false;
+            for (const auto& a : dev_rx) {
+                if (a.param == bridge::ControlParam::InputMonitor && a.bool_val) saw_im_fb = true;
+            }
+            EXPECT_TRUE(saw_im_fb);
+
+            // 5b. Explicit SetValue(mute=false) when already false must NOT invert switch!
+            EXPECT_TRUE(!engine.tracks()[0].mute);
+            auto m_off = adapters::osc_to_bridge_action({"/strip/1/mute", {0}}, "dev_core_full");
+            EXPECT_TRUE(sb.handle_device_action(*m_off));
+            EXPECT_TRUE(!engine.tracks()[0].mute);
+            auto m_on = adapters::osc_to_bridge_action({"/strip/1/mute", {1}}, "dev_core_full");
+            EXPECT_TRUE(sb.handle_device_action(*m_on));
+            EXPECT_TRUE(engine.tracks()[0].mute);
+
+            // 5c. AttentionTrack (0x4D) write + TargetMode::AttentionTrack resolution
+            auto att_act = adapters::osc_to_bridge_action({"/strip/3/attention", {1}}, "dev_core_full");
+            EXPECT_TRUE(att_act.has_value());
+            EXPECT_TRUE(sb.handle_device_action(*att_act));
+            EXPECT_EQ(engine.coexistence_status().daw_attention_track_idx, 2);
+
+            bridge::BridgeAction att_solo;
+            att_solo.device_id = "dev_core_full";
+            att_solo.source = bridge::ActionSource::DeviceInput;
+            att_solo.op_kind = bridge::ActionOpKind::SetValue;
+            att_solo.target_mode = bridge::TargetMode::AttentionTrack;
+            att_solo.param = bridge::ControlParam::Solo;
+            att_solo.bool_val = true;
+            EXPECT_TRUE(sb.handle_device_action(att_solo));
+            EXPECT_TRUE(engine.tracks()[2].solo);  // Track #3 (index 2) soloed via AttentionTrack!
+
+            // 5d. Inbound 0x007D live track color callback parser + 0x008C transport clock tick -> Play LED!
+            std::vector<uint8_t> cpay(116, 0);
+            auto put_be = [&](size_t w, uint32_t v) {
+                cpay[w * 4 + 0] = static_cast<uint8_t>((v >> 24) & 0xFF);
+                cpay[w * 4 + 1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+                cpay[w * 4 + 2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+                cpay[w * 4 + 3] = static_cast<uint8_t>(v & 0xFF);
+            };
+            put_be(1, 100);
+            put_be(15, 0x2D);
+            put_be(16, 0xFF112233u);
+            put_be(17, engine.tracks()[0].key.handle_id);
+            auto parsed_c = core::wire::parse_color_007d(cpay);
+            EXPECT_TRUE(parsed_c.has_value());
+            EXPECT_EQ(core::wire::argb_to_hex_color(parsed_c->argb), "#112233");
+
+            dev_rx.clear();
+            core::wire::DofFrame clk1{core::wire::OBJ_ENGINE, core::wire::IFACE_ENGINE, 0, 0x008C, 3, {0,0,0,0,0,0,0,10}};
+            core::wire::DofFrame clk2{core::wire::OBJ_ENGINE, core::wire::IFACE_ENGINE, 0, 0x008C, 3, {0,0,0,0,0,0,0,20}};
+            engine.handle_inbound_callback_frame(clk1, [](const std::vector<uint8_t>&) { return true; });
+            engine.handle_inbound_callback_frame(clk2, [](const std::vector<uint8_t>&) { return true; });
+            sb.flush_egress();
+            bool saw_play_on = false;
+            for (const auto& a : dev_rx) {
+                if (a.param == bridge::ControlParam::TransportPlay && a.bool_val) saw_play_on = true;
+            }
+            EXPECT_TRUE(saw_play_on);
+
+            // 5e. P1-3 latency metrics present in diagnostics_json()
+            std::string dj = engine.diagnostics_json();
+            EXPECT_TRUE(dj.find("\"action_to_host_confirm_ms\"") != std::string::npos);
+            EXPECT_TRUE(dj.find("\"host_auto_to_device_rx_ms\"") != std::string::npos);
+            EXPECT_TRUE(engine.metrics().compute_latency_stats("host_auto_to_device_rx_ms").count >= 1u);
+        }
+
         engine.stop();
     }
 

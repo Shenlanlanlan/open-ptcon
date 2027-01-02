@@ -144,8 +144,11 @@ void EuDOFEngine::teardown_live_connection() {
     if (keepalive_thread_.joinable()) keepalive_thread_.join();
     if (udp_thread_.joinable()) udp_thread_.join();
     next_focus_poll_ms_ = 0;
+    last_transport_tick_val_.store(0);
+    last_transport_tick_mono_ms_.store(0);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
+        pending_fader_write_ms_.clear();
         last_daw_focus_pid_.clear();
         last_daw_leftmost_pid_.clear();
         last_daw_attention_pid_.clear();
@@ -342,10 +345,50 @@ void EuDOFEngine::supervisor_loop() {
                 }
                 if (changed) {
                     if (auto t = match_track_by_pid(raw_pid); t.has_value()) {
-                        std::lock_guard<std::mutex> lk(state_mu_);
-                        last_daw_attention_idx_ = static_cast<int32_t>(t->index);
-                        last_daw_attention_name_ = t->name;
+                        {
+                            std::lock_guard<std::mutex> lk(state_mu_);
+                            last_daw_attention_idx_ = static_cast<int32_t>(t->index);
+                            last_daw_attention_name_ = t->name;
+                        }
+                        HostFeedbackEvent ev;
+                        ev.kind = HostFeedbackEvent::Kind::AttentionChanged;
+                        ev.track = t->key;
+                        ev.track_index = t->index;
+                        ev.display_text = t->name;
+                        ev.event_mono_ms = now_ms;
+                        emit_feedback(ev);
                     }
+                }
+            }
+
+            // 4) Transport Stop detection: if 0x008C clock stops advancing for >450ms while playing, confirm via 0x002F!
+            bool was_playing = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                was_playing = transport_state_["play"];
+            }
+            const int64_t last_tick_ms = last_transport_tick_mono_ms_.load();
+            if (was_playing && last_tick_ms > 0 && (now_ms - last_tick_ms) > 450) {
+                auto play_lamp = read_transport_lamp_live_002f("play");
+                if (!play_lamp.has_value() || !*play_lamp) {
+                    {
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        transport_state_["play"] = false;
+                        transport_state_["stop"] = true;
+                        transport_state_["record"] = false;
+                    }
+                    HostFeedbackEvent ep;
+                    ep.kind = HostFeedbackEvent::Kind::TransportChanged;
+                    ep.switch_name = "play";
+                    ep.bool_value = false;
+                    ep.event_mono_ms = now_ms;
+                    emit_feedback(ep);
+                    HostFeedbackEvent es;
+                    es.kind = HostFeedbackEvent::Kind::TransportChanged;
+                    es.switch_name = "stop";
+                    es.bool_value = true;
+                    es.event_mono_ms = now_ms;
+                    emit_feedback(es);
                 }
             }
         }
@@ -540,15 +583,7 @@ bool EuDOFEngine::connect_and_attach_live() {
     // Brief settle so Pro Tools finishes pushing initial 0x0007 value tables
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
-    // 6. Query session metadata & enumerate tracks
-    auto r_sess = rpc_call(wire::build_get_session_info_000a(), wire::IFACE_SESSION, 0x000A);
-    if (r_sess.has_value()) {
-        auto strs = wire::extract_u16be_ascii_strings(r_sess->payload, 2, 10);
-        if (!strs.empty()) {
-            std::lock_guard<std::mutex> lk(state_mu_);
-            session_name_ = strs.front();
-        }
-    }
+    // 6. Query session metadata & enumerate tracks (parsed cleanly inside refresh_tracks_live)
 
     refresh_tracks_live();
     if (topology_.tracks_snapshot().empty()) {
@@ -710,6 +745,41 @@ void EuDOFEngine::udp_meter_loop(int udp_fd, uint64_t epoch) {
 
 bool EuDOFEngine::refresh_tracks_live() {
     if (dry_run_) return true;
+
+    // Query 0x000A session metadata FIRST so same-GUID clone switches are caught via full session path/name signature!
+    std::string live_session_sig;
+    if (auto r0a = rpc_call(wire::build_get_session_info_000a(), wire::IFACE_ATTR, 0x000A, 1500); r0a.has_value()) {
+        auto strs = wire::extract_u16be_ascii_strings(r0a->payload, 2, 256);
+        std::string sess_path;
+        std::string sess_short;
+        std::string sess_guid;
+        for (const auto& s : strs) {
+            if (s.find(".ptx") != std::string::npos || s.find('/') != std::string::npos) {
+                if (sess_path.empty() || s.find(".ptx") != std::string::npos) sess_path = s;
+            } else if (!s.empty() && s.front() == '{') {
+                if (sess_guid.empty()) sess_guid = s;
+            } else if (s.rfind("ProTools ", 0) != 0 && s.rfind("Pro Tools", 0) != 0 &&
+                       s.rfind("127.0.0.1", 0) != 0 && sess_short.empty()) {
+                sess_short = s;
+            }
+        }
+        std::string display_name = sess_short;
+        if (!sess_path.empty()) {
+            size_t slash = sess_path.find_last_of('/');
+            std::string base = (slash == std::string::npos) ? sess_path : sess_path.substr(slash + 1);
+            if (base.size() > 4 && base.compare(base.size() - 4, 4, ".ptx") == 0) {
+                base.resize(base.size() - 4);
+            }
+            if (!base.empty()) display_name = base;
+        }
+        if (display_name.empty()) display_name = !sess_guid.empty() ? sess_guid : (strs.empty() ? "" : strs.front());
+        live_session_sig = !sess_path.empty() ? sess_path : (display_name + "|" + sess_guid);
+        if (!display_name.empty()) {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            session_name_ = display_name;
+        }
+    }
+
     auto r02 = rpc_call(wire::build_root_handles_0002(), wire::IFACE_NODE, 0x0002);
     if (!r02.has_value()) return false;
     auto roots = wire::parse_root_handles_0002(r02->payload);
@@ -799,7 +869,7 @@ bool EuDOFEngine::refresh_tracks_live() {
         if (tracks[i].track_number.empty()) tracks[i].track_number = std::to_string(i + 1);
     }
 
-    auto diff = topology_.apply_track_enumeration(tracks);
+    auto diff = topology_.apply_track_enumeration(tracks, std::nullopt, live_session_sig);
 
     // P0-1: Safely close ONLY same-session deleted track slots (NEVER release stale-session handles!)
     for (const auto& dead : diff.slots_to_close_same_session) {
@@ -826,6 +896,7 @@ bool EuDOFEngine::refresh_tracks_live() {
         }
         if (need_cmds && !cmd_roots.empty()) {
             resolve_transport_commands_live(cmd_roots);
+            sync_transport_lamps_live();
         }
     }
 
@@ -891,6 +962,10 @@ bool EuDOFEngine::refresh_tracks_live() {
         if (auto rec_st = read_strip_led_live_002f(t.key, wire::PT_ROLE_RECORD_LED); rec_st.has_value()) {
             t.rec_arm = *rec_st;
             topology_.update_track_live_switch(t.key, "rec", t.rec_arm);
+        }
+        if (auto im_st = read_strip_led_live_002f(t.key, wire::PT_ROLE_INPUT_MONITOR); im_st.has_value()) {
+            t.input_monitor = *im_st;
+            topology_.update_track_live_switch(t.key, "input_mon", t.input_monitor);
         }
         // Push progressive snapshot after Bank 1 (tracks 1..8) finishes so Page 1 faders/LEDs snap in immediately!
         if (ti == 7 || (ti + 1 == updated.size() && ti < 7)) {
@@ -1249,6 +1324,20 @@ void EuDOFEngine::handle_inbound_callback_frame(
         }
         if (decision.slot_kind == StripSlotKind::Fader) {
             if (fb->prim == 0 && fb->val <= 1023) {
+                // P1-3: Measure action_to_host_confirm_ms when Pro Tools confirms a recent fader write!
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    auto pit = pending_fader_write_ms_.find(*decision.track);
+                    if (pit != pending_fader_write_ms_.end()) {
+                        double dt = static_cast<double>(now_ms - pit->second);
+                        pending_fader_write_ms_.erase(pit);
+                        if (dt >= 0.0 && dt <= 1500.0) {
+                            auto id = topology_.identity();
+                            metrics_.record_latency({"action_to_host_confirm_ms", LatencyPhase::Steady, dt,
+                                                     id.conn_epoch, id.session_instance_id, id.topology_rev});
+                        }
+                    }
+                }
                 float norm = std::clamp(static_cast<float>(fb->val) / 1023.0f, 0.0f, 1.0f);
                 std::string lbl = label_for_fader_index(static_cast<uint16_t>(fb->val));
                 topology_.update_track_live_fader(*decision.track, norm, lbl);
@@ -1275,6 +1364,7 @@ void EuDOFEngine::handle_inbound_callback_frame(
             if (decision.slot_kind == StripSlotKind::Solo) sw = "solo";
             else if (decision.slot_kind == StripSlotKind::Select) sw = "select";
             else if (decision.slot_kind == StripSlotKind::RecordLed) sw = "rec";
+            else if (decision.slot_kind == StripSlotKind::InputMonitor) sw = "input_mon";
             if (!sw.empty()) {
                 bool on = (fb->val != 0);
                 topology_.update_track_live_switch(*decision.track, sw, on);
@@ -1285,6 +1375,57 @@ void EuDOFEngine::handle_inbound_callback_frame(
                 ev.bool_value = on;
                 ev.event_mono_ms = now_ms;
                 emit_feedback(ev);
+            }
+        }
+        return;
+    }
+
+    // 4b. Real-time Track Color Change pushback (ENGINE : 0x007D, 116B)
+    if (frame.iface == wire::IFACE_ENGINE && frame.meth == 0x007D) {
+        if (auto ce = wire::parse_color_007d(frame.payload); ce.has_value() && ce->track_hid != 0) {
+            std::string hex = wire::argb_to_hex_color(ce->argb);
+            if (auto tk = topology_.update_track_live_color(ce->track_hid, hex); tk.has_value()) {
+                HostFeedbackEvent ev;
+                ev.kind = HostFeedbackEvent::Kind::TrackColorChanged;
+                ev.track = *tk;
+                ev.display_text = hex;
+                ev.event_mono_ms = platform_->monotonic_ms();
+                emit_feedback(ev);
+            }
+        }
+        return;
+    }
+
+    // 4c. Transport Clock Tick pushback (ENGINE : 0x008C, 8B) -> real-time Play LED detection!
+    if (frame.iface == wire::IFACE_ENGINE && frame.meth == 0x008C && frame.payload.size() >= 8) {
+        uint64_t tick = (static_cast<uint64_t>(wire::read_u32_be(frame.payload.data())) << 32) |
+                        static_cast<uint64_t>(wire::read_u32_be(frame.payload.data() + 4));
+        uint64_t prev = last_transport_tick_val_.exchange(tick);
+        if (prev != 0 && tick != prev) {
+            const int64_t now_ms = platform_->monotonic_ms();
+            last_transport_tick_mono_ms_.store(now_ms);
+            bool transitioned_to_play = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                if (!transport_state_["play"]) {
+                    transport_state_["play"] = true;
+                    transport_state_["stop"] = false;
+                    transitioned_to_play = true;
+                }
+            }
+            if (transitioned_to_play) {
+                HostFeedbackEvent ep;
+                ep.kind = HostFeedbackEvent::Kind::TransportChanged;
+                ep.switch_name = "play";
+                ep.bool_value = true;
+                ep.event_mono_ms = now_ms;
+                emit_feedback(ep);
+                HostFeedbackEvent es;
+                es.kind = HostFeedbackEvent::Kind::TransportChanged;
+                es.switch_name = "stop";
+                es.bool_value = false;
+                es.event_mono_ms = now_ms;
+                emit_feedback(es);
             }
         }
         return;
@@ -1343,12 +1484,13 @@ bool EuDOFEngine::acquire_strip(const TrackKey& track, const std::string& consum
     if (!dry_run_) {
         std::string err;
         if (need_0014) {
-            // Bind Fader/Mute (6), Solo (9), Select (10), Record LED (12) on the SAME local_proc_id!
-            const std::pair<uint32_t, uint32_t> strip_fns[4] = {
+            // Bind Fader/Mute (6), Solo (9), Select (10), Record LED (12), Input Monitor (7) on the SAME local_proc_id!
+            const std::pair<uint32_t, uint32_t> strip_fns[5] = {
                 {wire::P23_VOLUME_FADER, slot->fader_local_slot},
                 {wire::P23_SOLO, slot->solo_local_slot},
                 {wire::P23_SELECT, slot->select_local_slot},
-                {12u, slot->rec_local_slot}
+                {12u, slot->rec_local_slot},
+                {wire::P23_INPUT_MONITOR, slot->input_mon_local_slot}
             };
             for (const auto& [fn, lslot] : strip_fns) {
                 auto r14 = rpc_call(
@@ -1425,6 +1567,9 @@ void EuDOFEngine::refresh_strip_values(const TrackKey& track) {
     }
     if (auto rec_st = read_strip_led_live_002f(track, wire::PT_ROLE_RECORD_LED); rec_st.has_value()) {
         topology_.update_track_live_switch(track, "rec", *rec_st);
+    }
+    if (auto im_st = read_strip_led_live_002f(track, wire::PT_ROLE_INPUT_MONITOR); im_st.has_value()) {
+        topology_.update_track_live_switch(track, "input_mon", *im_st);
     }
 }
 
@@ -1520,6 +1665,54 @@ std::optional<bool> EuDOFEngine::read_strip_led_live_002f(const TrackKey& track,
     }
     if (!r2f.has_value()) return std::nullopt;
     return wire::decode_strip_led_002f_reply(r2f->payload);
+}
+
+std::optional<bool> EuDOFEngine::read_transport_lamp_live_002f(const std::string& cmd) {
+    if (dry_run_) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        auto it = transport_state_.find(cmd);
+        return (it != transport_state_.end()) ? std::optional<bool>(it->second) : std::nullopt;
+    }
+    ControlHandle h;
+    {
+        std::lock_guard<std::mutex> lk(cmd_mu_);
+        auto it = transport_cmds_.find(cmd);
+        if (it == transport_cmds_.end()) return std::nullopt;
+        h = it->second;
+    }
+    auto sl = allocator_.allocate(2, SlotPoolKind::EphemeralTemp);
+    if (!sl.has_value()) return std::nullopt;
+    ScopedTempSlot guard(allocator_, *sl, 2);
+    topology_.register_known_aux_range(*sl, 2);
+    auto r2f = rpc_call(wire::build_bind_control_002f(
+                            pt_node_id_, h.handle_id, h.handle_gen, our_node_id_, h.node_type, 0u, *sl),
+                        wire::IFACE_ENGINE, 0x002F, 1500);
+    std::string uerr;
+    if (!wire_send_tcp(wire::build_unbind_control_0088(
+                           pt_node_id_, h.handle_id, h.handle_gen, our_node_id_, *sl), uerr)) {
+        guard.mark_unsafe();
+    }
+    if (!r2f.has_value()) return std::nullopt;
+    return wire::decode_transport_lamp_002f_reply(r2f->payload, h.handle_id);
+}
+
+void EuDOFEngine::sync_transport_lamps_live() {
+    if (dry_run_) return;
+    const int64_t now_ms = platform_->monotonic_ms();
+    for (const char* cmd : {"play", "stop", "record"}) {
+        if (auto v = read_transport_lamp_live_002f(cmd); v.has_value()) {
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                transport_state_[cmd] = *v;
+            }
+            HostFeedbackEvent ev;
+            ev.kind = HostFeedbackEvent::Kind::TransportChanged;
+            ev.switch_name = cmd;
+            ev.bool_value = *v;
+            ev.event_mono_ms = now_ms;
+            emit_feedback(ev);
+        }
+    }
 }
 
 std::optional<std::pair<uint32_t, uint32_t>> EuDOFEngine::resolve_subblock_live(
@@ -1706,6 +1899,10 @@ bool EuDOFEngine::set_fader_norm(const std::string& device_id, uint64_t gesture_
     item.enqueued_mono_ms = platform_->monotonic_ms();
     item.wire_frame = wire::build_control_value_0046(
         pt_node_id_, target_hid, target_gen, our_node_id_, idx, 0, 1, wire_seq_.fetch_add(1));
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        pending_fader_write_ms_[track] = item.enqueued_mono_ms;
+    }
     send_queue_.enqueue(std::move(item));
 
     if (dry_run_) {
@@ -1845,7 +2042,34 @@ bool EuDOFEngine::set_pan_3d(const std::string&, uint64_t gesture_id, const Trac
     return true;
 }
 
-bool EuDOFEngine::set_track_switch(const std::string&, const TrackKey& track, const std::string& sw_name, bool on) {
+bool EuDOFEngine::set_track_switch(const std::string&, const TrackKey& track,
+                                   const std::string& sw_name, bool on, bool is_toggle) {
+    // When caller requests an explicit SetValue (not Toggle), check live known state so we never
+    // accidentally invert a switch that is ALREADY in the desired state with a blind 1->0 pulse!
+    if (!is_toggle && sw_name != "select") {
+        std::optional<bool> cur;
+        if (dry_run_) {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            for (const auto& t : dry_tracks_) {
+                if (t.key == track) {
+                    if (sw_name == "mute") cur = t.mute;
+                    else if (sw_name == "solo") cur = t.solo;
+                    else if (sw_name == "rec") cur = t.rec_arm;
+                    else if (sw_name == "input_mon") cur = t.input_monitor;
+                    break;
+                }
+            }
+        } else if (auto t = topology_.find_track_by_key(track); t.has_value()) {
+            if (sw_name == "mute") cur = t->mute;
+            else if (sw_name == "solo") cur = t->solo;
+            else if (sw_name == "rec") cur = t->rec_arm;
+            else if (sw_name == "input_mon") cur = t->input_monitor;
+        }
+        if (cur.has_value() && *cur == on) {
+            return true;
+        }
+    }
+
     uint32_t event_type = 0;
     std::optional<ControlHandle> ctrl;
     if (sw_name == "mute") {
@@ -1857,6 +2081,8 @@ bool EuDOFEngine::set_track_switch(const std::string&, const TrackKey& track, co
         ctrl = resolve_track_control(track, wire::P23_SELECT, wire::PT_ROLE_SELECT);
     } else if (sw_name == "rec") {
         ctrl = resolve_track_control(track, wire::P23_RECORD_ARM, wire::PT_ROLE_RECORD_ARM);
+    } else if (sw_name == "input_mon") {
+        ctrl = resolve_track_control(track, wire::P23_INPUT_MONITOR, wire::PT_ROLE_INPUT_MONITOR);
     }
     uint32_t target_hid = ctrl ? ctrl->handle_id : track.handle_id;
     uint32_t target_gen = ctrl ? ctrl->handle_gen : track.handle_gen;
@@ -1882,14 +2108,16 @@ bool EuDOFEngine::set_track_switch(const std::string&, const TrackKey& track, co
     send_queue_.enqueue(std::move(rel));
 
     if (dry_run_) {
+        bool new_val = on;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             for (auto& t : dry_tracks_) {
                 if (t.key == track) {
-                    if (sw_name == "mute") t.mute = on;
-                    else if (sw_name == "solo") t.solo = on;
-                    else if (sw_name == "select") t.selected = on;
-                    else if (sw_name == "rec") t.rec_arm = on;
+                    if (sw_name == "mute") { new_val = is_toggle ? !t.mute : on; t.mute = new_val; }
+                    else if (sw_name == "solo") { new_val = is_toggle ? !t.solo : on; t.solo = new_val; }
+                    else if (sw_name == "select") { new_val = is_toggle ? !t.selected : on; t.selected = new_val; }
+                    else if (sw_name == "rec") { new_val = is_toggle ? !t.rec_arm : on; t.rec_arm = new_val; }
+                    else if (sw_name == "input_mon") { new_val = is_toggle ? !t.input_monitor : on; t.input_monitor = new_val; }
                     break;
                 }
             }
@@ -1898,11 +2126,77 @@ bool EuDOFEngine::set_track_switch(const std::string&, const TrackKey& track, co
         ev.kind = HostFeedbackEvent::Kind::SwitchChanged;
         ev.track = track;
         ev.switch_name = sw_name;
-        ev.bool_value = on;
+        ev.bool_value = new_val;
         ev.event_mono_ms = platform_->monotonic_ms();
         emit_feedback(ev);
     }
     return true;
+}
+
+bool EuDOFEngine::set_attention_track(const TrackKey& track) {
+    auto t = dry_run_ ? std::optional<TrackSnapshot>{} : topology_.find_track_by_key(track);
+    if (dry_run_) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        for (const auto& dt : dry_tracks_) {
+            if (dt.key == track) { t = dt; break; }
+        }
+    }
+    if (!t.has_value()) return false;
+    std::string pid = t->persistence_id;
+    if (!dry_run_) {
+        if (pid.empty()) {
+            auto r18 = rpc_call(wire::build_get_proc_str_attr_0018(pt_node_id_, track.handle_id, track.handle_gen, wire::ATTR_PROC_PID),
+                                wire::IFACE_ENGINE, 0x0018, 1500);
+            if (r18.has_value()) pid = wire::parse_utf16be_len_prefixed_reply(r18->payload);
+        }
+        if (pid.empty()) return false;
+        std::string err;
+        if (!wire_send_tcp(wire::build_node_str_attr_0013(wire::ATTR_NODE_ATTENTION_TRACK, pid), err)) {
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        last_daw_attention_pid_ = pid;
+        last_daw_attention_idx_ = static_cast<int32_t>(t->index);
+        last_daw_attention_name_ = t->name;
+    }
+    HostFeedbackEvent ev;
+    ev.kind = HostFeedbackEvent::Kind::AttentionChanged;
+    ev.track = t->key;
+    ev.track_index = t->index;
+    ev.display_text = t->name;
+    ev.event_mono_ms = platform_->monotonic_ms();
+    emit_feedback(ev);
+    return true;
+}
+
+bool EuDOFEngine::clear_attention_track() {
+    if (!dry_run_) {
+        std::string err;
+        if (!wire_send_tcp(wire::build_node_str_attr_0013(wire::ATTR_NODE_ATTENTION_TRACK, ""), err)) {
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        last_daw_attention_pid_.clear();
+        last_daw_attention_idx_ = -1;
+        last_daw_attention_name_.clear();
+    }
+    HostFeedbackEvent ev;
+    ev.kind = HostFeedbackEvent::Kind::AttentionChanged;
+    ev.track_index = UINT32_MAX;
+    ev.event_mono_ms = platform_->monotonic_ms();
+    emit_feedback(ev);
+    return true;
+}
+
+void EuDOFEngine::record_device_rx_latency_ms(double ms) {
+    if (ms < 0.0 || ms > 5000.0) return;
+    auto id = topology_.identity();
+    metrics_.record_latency({"host_auto_to_device_rx_ms", LatencyPhase::Steady, ms,
+                             id.conn_epoch, id.session_instance_id, id.topology_rev});
 }
 
 bool EuDOFEngine::set_transport(const std::string&, const std::string& cmd, bool on) {
@@ -2068,7 +2362,8 @@ std::string EuDOFEngine::diagnostics_json() const {
         << "\"sent_frames\":" << send_queue_.sent_frame_count() << ","
         << "\"aborted_clean\":" << send_queue_.aborted_clean_count() << ","
         << "\"aborted_partial\":" << send_queue_.aborted_partial_count() << ","
-        << "\"outcome_unknown\":" << send_queue_.outcome_unknown_count()
+        << "\"outcome_unknown\":" << send_queue_.outcome_unknown_count() << ","
+        << "\"metrics\":" << metrics_.to_json_summary()
         << "}";
     return oss.str();
 }

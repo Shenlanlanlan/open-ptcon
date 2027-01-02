@@ -226,6 +226,13 @@ std::optional<bridge::BridgeAction> osc_to_bridge_action(
         else a.param = bridge::ControlParam::TransportLoop;
         return a;
     }
+    if (addr == "/attention/clear") {
+        a.target_mode = bridge::TargetMode::BridgeSystem;
+        a.op_kind = bridge::ActionOpKind::Momentary;
+        a.param = bridge::ControlParam::SetAttention;
+        a.bool_val = false;
+        return a;
+    }
     if (addr == "/cmd/exec" && !msg.args.empty()) {
         a.target_mode = bridge::TargetMode::GlobalTransport;
         a.op_kind = bridge::ActionOpKind::Momentary;
@@ -347,13 +354,20 @@ std::optional<bridge::BridgeAction> osc_to_bridge_action(
             a.axes.push_back({"v", arg_as_float(msg.args[0]), true});
             return a;
         }
-        if ((sub == "mute" || sub == "solo" || sub == "select" || sub == "rec") && !msg.args.empty()) {
+        if ((sub == "mute" || sub == "solo" || sub == "select" || sub == "rec" || sub == "input_mon") && !msg.args.empty()) {
             a.op_kind = bridge::ActionOpKind::SetValue;
             a.bool_val = arg_as_float(msg.args[0]) > 0.5f;
             if (sub == "mute") a.param = bridge::ControlParam::Mute;
             else if (sub == "solo") a.param = bridge::ControlParam::Solo;
             else if (sub == "select") a.param = bridge::ControlParam::Select;
-            else a.param = bridge::ControlParam::RecordArm;
+            else if (sub == "rec") a.param = bridge::ControlParam::RecordArm;
+            else a.param = bridge::ControlParam::InputMonitor;
+            return a;
+        }
+        if (sub == "attention") {
+            a.op_kind = bridge::ActionOpKind::Momentary;
+            a.param = bridge::ControlParam::SetAttention;
+            a.bool_val = msg.args.empty() ? true : (arg_as_float(msg.args[0]) > 0.5f);
             return a;
         }
     }
@@ -397,6 +411,12 @@ std::vector<OscMessage> bridge_action_to_osc(const bridge::BridgeAction& action)
             break;
         case bridge::ControlParam::RecordArm:
             out.push_back({sp + "/rec", {int32_t{action.bool_val ? 1 : 0}}});
+            break;
+        case bridge::ControlParam::InputMonitor:
+            out.push_back({sp + "/input_mon", {int32_t{action.bool_val ? 1 : 0}}});
+            break;
+        case bridge::ControlParam::TrackColor:
+            if (!action.text_val.empty()) out.push_back({sp + "/color", {action.text_val}});
             break;
         case bridge::ControlParam::MeterMain: {
             float v = (!action.axes.empty() && action.meter_avail != core::MeterAvailability::Unavailable)

@@ -158,6 +158,7 @@ private:
     std::map<std::string, DeviceSlot> devices_;
     std::map<std::string, DeviceViewConfig> saved_configs_;
     std::optional<core::TrackKey> selected_track_;
+    std::optional<core::TrackKey> attention_track_;
     DevicesChangedCb devices_changed_cb_;
     GlobalEventCb global_event_cb_;
     void notify_devices_changed(size_t count);

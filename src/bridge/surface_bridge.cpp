@@ -1,6 +1,7 @@
 #include "bridge/surface_bridge.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <set>
 
 namespace opendof::bridge {
@@ -273,6 +274,12 @@ std::optional<core::TrackKey> SurfaceBridge::resolve_target_locked(DeviceSlot& d
         if (!tracks.empty()) return tracks.front().key;
         return std::nullopt;
     }
+    if (action.target_mode == TargetMode::AttentionTrack) {
+        if (attention_track_.has_value()) return *attention_track_;
+        if (selected_track_.has_value()) return *selected_track_;
+        if (!tracks.empty()) return tracks.front().key;
+        return std::nullopt;
+    }
     if (action.target_mode == TargetMode::BankSlot) {
         uint32_t idx = dev.cfg.bank_offset + action.bank_slot_index;
         if (idx < tracks.size()) return tracks[idx].key;
@@ -406,6 +413,9 @@ bool SurfaceBridge::handle_device_action(const BridgeAction& action) {
     if (action.param == ControlParam::TransportRecord) return engine_.set_transport(action.device_id, "record", action.bool_val);
     if (action.param == ControlParam::TransportLoop) return engine_.set_transport(action.device_id, "loop", action.bool_val);
     if (action.param == ControlParam::GlobalCommand) return engine_.execute_command(action.text_val).ok;
+    if (action.param == ControlParam::SetAttention && action.target_mode == TargetMode::BridgeSystem && !action.bool_val) {
+        return engine_.clear_attention_track();
+    }
 
     std::optional<core::TrackKey> target;
     {
@@ -450,9 +460,11 @@ bool SurfaceBridge::handle_device_action(const BridgeAction& action) {
             return engine_.set_pan_3d(action.device_id, action.gesture_id, *target, x, y, z);
         }
         case ControlParam::Mute:
-            return engine_.set_track_switch(action.device_id, *target, "mute", action.bool_val);
+            return engine_.set_track_switch(action.device_id, *target, "mute", action.bool_val,
+                                            action.op_kind == ActionOpKind::Toggle);
         case ControlParam::Solo:
-            return engine_.set_track_switch(action.device_id, *target, "solo", action.bool_val);
+            return engine_.set_track_switch(action.device_id, *target, "solo", action.bool_val,
+                                            action.op_kind == ActionOpKind::Toggle);
         case ControlParam::Select: {
             std::vector<std::string> follow_moved;
             if (action.bool_val) {
@@ -467,12 +479,19 @@ bool SurfaceBridge::handle_device_action(const BridgeAction& action) {
                     follow_moved = sync_follow_selected_devices_locked(static_cast<uint32_t>(sel_idx));
                 }
             }
-            bool ok = engine_.set_track_switch(action.device_id, *target, "select", action.bool_val);
+            bool ok = engine_.set_track_switch(action.device_id, *target, "select", action.bool_val,
+                                               action.op_kind == ActionOpKind::Toggle);
             for (const auto& id : follow_moved) send_full_snapshot(id);
             return ok;
         }
         case ControlParam::RecordArm:
-            return engine_.set_track_switch(action.device_id, *target, "rec", action.bool_val);
+            return engine_.set_track_switch(action.device_id, *target, "rec", action.bool_val,
+                                            action.op_kind == ActionOpKind::Toggle);
+        case ControlParam::InputMonitor:
+            return engine_.set_track_switch(action.device_id, *target, "input_mon", action.bool_val,
+                                            action.op_kind == ActionOpKind::Toggle);
+        case ControlParam::SetAttention:
+            return action.bool_val ? engine_.set_attention_track(*target) : engine_.clear_attention_track();
         case ControlParam::AutomationMode: {
             std::string m = !action.text_val.empty() ? action.text_val : std::to_string(action.int_val);
             return engine_.set_automation_mode(*target, m).ok;
@@ -570,6 +589,7 @@ void SurfaceBridge::send_full_snapshot(const std::string& device_id) {
             push_strip(ControlParam::Solo, 0.0f, t.solo, "");
             push_strip(ControlParam::Select, 0.0f, t.selected, "");
             push_strip(ControlParam::RecordArm, 0.0f, t.rec_arm, "");
+            push_strip(ControlParam::InputMonitor, 0.0f, t.input_monitor, "");
         } else {
             // Clear unused strip slots cleanly (e.g. partial last bank page)
             auto push_empty = [&](ControlParam p, float v, bool b, const std::string& txt) {
@@ -634,6 +654,16 @@ void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
         gtu.int_val = static_cast<int32_t>(trks.size());
         gtu.timestamp_ms = ev.event_mono_ms;
         emit_global_event(gtu);
+        return;
+    }
+
+    if (ev.kind == core::HostFeedbackEvent::Kind::AttentionChanged) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (ev.track_index == UINT32_MAX || ev.track.guid.empty()) {
+            attention_track_.reset();
+        } else {
+            attention_track_ = ev.track;
+        }
         return;
     }
 
@@ -861,6 +891,19 @@ void SurfaceBridge::on_host_feedback(const core::HostFeedbackEvent& ev) {
                 else if (ev.switch_name == "solo") a.param = ControlParam::Solo;
                 else if (ev.switch_name == "select") a.param = ControlParam::Select;
                 else if (ev.switch_name == "rec") a.param = ControlParam::RecordArm;
+                else if (ev.switch_name == "input_mon") a.param = ControlParam::InputMonitor;
+                a.timestamp_ms = ev.event_mono_ms;
+                dev.egress.push_reliable(std::move(a));
+                pushed = true;
+            } else if (ev.kind == core::HostFeedbackEvent::Kind::TrackColorChanged) {
+                BridgeAction a;
+                a.device_id = dev_id;
+                a.source = ActionSource::HostFeedback;
+                a.op_kind = ActionOpKind::StateNotify;
+                a.target_mode = TargetMode::BankSlot;
+                a.bank_slot_index = i;
+                a.param = ControlParam::TrackColor;
+                a.text_val = ev.display_text;
                 a.timestamp_ms = ev.event_mono_ms;
                 dev.egress.push_reliable(std::move(a));
                 pushed = true;
@@ -886,8 +929,21 @@ void SurfaceBridge::flush_egress() {
             }
         }
     }
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     for (const auto& [fn, items] : batches) {
-        for (const auto& a : items) fn(a);
+        for (const auto& a : items) {
+            fn(a);
+            if (a.source == ActionSource::HostFeedback && a.timestamp_ms > 0 &&
+                (a.param == ControlParam::Fader || a.param == ControlParam::Mute ||
+                 a.param == ControlParam::Solo || a.param == ControlParam::RecordArm ||
+                 a.param == ControlParam::InputMonitor)) {
+                double dt = static_cast<double>(now_ms - a.timestamp_ms);
+                if (dt >= 0.0 && dt <= 2000.0) {
+                    engine_.record_device_rx_latency_ms(dt);
+                }
+            }
+        }
     }
 }
 

@@ -19,6 +19,7 @@ void TopologyAndSubscriptionManager::begin_new_connection_epoch(uint64_t conn_ep
     topology_dirty_ = false;
     reconnect_escalation_ = false;
     last_session_root_hg_.reset();
+    last_session_sig_.clear();
     current_tracks_.clear();
     active_by_track_.clear();
     active_slot_to_track_.clear();
@@ -41,7 +42,8 @@ bool TopologyAndSubscriptionManager::is_topology_dirty() const {
 
 TopologyDiffResult TopologyAndSubscriptionManager::apply_track_enumeration(
     const std::vector<TrackSnapshot>& new_tracks,
-    std::optional<std::pair<uint32_t, uint32_t>> session_root_hg) {
+    std::optional<std::pair<uint32_t, uint32_t>> session_root_hg,
+    const std::string& session_signature) {
     std::lock_guard<std::mutex> lk(mu_);
     TopologyDiffResult res;
 
@@ -49,6 +51,7 @@ TopologyDiffResult TopologyAndSubscriptionManager::apply_track_enumeration(
     if (current_tracks_.empty() && active_by_track_.empty()) {
         current_tracks_ = new_tracks;
         last_session_root_hg_ = session_root_hg;
+        if (!session_signature.empty()) last_session_sig_ = session_signature;
         if (id_.session_instance_id == 0) id_.session_instance_id = 1;
         id_.topology_rev += 1;
         topology_dirty_ = false;
@@ -83,6 +86,8 @@ TopologyDiffResult TopologyAndSubscriptionManager::apply_track_enumeration(
     // 4. Same GUID appears with mutated (hid, gen) across ALL shared GUIDs -> SessionSwitch.
     bool root_changed = (last_session_root_hg_.has_value() && session_root_hg.has_value() &&
                          *last_session_root_hg_ != *session_root_hg);
+    bool session_sig_changed = (!last_session_sig_.empty() && !session_signature.empty() &&
+                                last_session_sig_ != session_signature);
 
     size_t surviving_exact = 0;
     for (const auto& k : old_keys) {
@@ -95,10 +100,12 @@ TopologyDiffResult TopologyAndSubscriptionManager::apply_track_enumeration(
     }
 
     bool is_session_switch = root_changed ||
+                             session_sig_changed ||
                              (old_keys.empty() != new_keys.empty()) ||
                              same_guid_gen_shifted_all;
 
-    if (exact_same && !root_changed) {
+    if (exact_same && !root_changed && !session_sig_changed) {
+        if (!session_signature.empty()) last_session_sig_ = session_signature;
         current_tracks_ = new_tracks;
         topology_dirty_ = false;
         res.kind = TopologyChangeKind::Unchanged;
@@ -115,11 +122,13 @@ TopologyDiffResult TopologyAndSubscriptionManager::apply_track_enumeration(
         id_.topology_rev += 1;
         topology_dirty_ = false;
         last_session_root_hg_ = session_root_hg;
+        if (!session_signature.empty()) last_session_sig_ = session_signature;
         current_tracks_ = new_tracks;
 
         for (auto& [_, slot] : active_by_track_) {
             slot.state = PersistentSlotState::QuarantinedStaleSession;
-            for (uint32_t sid : {slot.fader_local_slot, slot.solo_local_slot, slot.select_local_slot, slot.rec_local_slot}) {
+            for (uint32_t sid : {slot.fader_local_slot, slot.solo_local_slot, slot.select_local_slot,
+                                 slot.rec_local_slot, slot.input_mon_local_slot}) {
                 if (sid != 0) quarantined_by_slot_[sid] = slot;
             }
             res.stale_session_quarantined.push_back(slot);
@@ -157,7 +166,8 @@ TopologyDiffResult TopologyAndSubscriptionManager::apply_track_enumeration(
     for (const auto& tk : to_remove) {
         auto slot = active_by_track_[tk];
         slot.state = PersistentSlotState::QuarantinedClosing;
-        for (uint32_t sid : {slot.fader_local_slot, slot.solo_local_slot, slot.select_local_slot, slot.rec_local_slot}) {
+        for (uint32_t sid : {slot.fader_local_slot, slot.solo_local_slot, slot.select_local_slot,
+                             slot.rec_local_slot, slot.input_mon_local_slot}) {
             if (sid != 0) {
                 active_slot_to_track_.erase(sid);
                 quarantined_by_slot_[sid] = slot;
@@ -202,12 +212,14 @@ std::optional<PersistentStripSlot> TopologyAndSubscriptionManager::acquire_strip
     auto solo_base = allocator_.allocate(2, SlotPoolKind::PersistentStrip);
     auto sel_base = allocator_.allocate(2, SlotPoolKind::PersistentStrip);
     auto rec_base = allocator_.allocate(2, SlotPoolKind::PersistentStrip);
-    if (!proc_base || !fader_base || !solo_base || !sel_base || !rec_base) {
+    auto inmon_base = allocator_.allocate(2, SlotPoolKind::PersistentStrip);
+    if (!proc_base || !fader_base || !solo_base || !sel_base || !rec_base || !inmon_base) {
         if (proc_base) allocator_.release(*proc_base, 2, SlotPoolKind::PersistentStrip, true);
         if (fader_base) allocator_.release(*fader_base, 2, SlotPoolKind::PersistentStrip, true);
         if (solo_base) allocator_.release(*solo_base, 2, SlotPoolKind::PersistentStrip, true);
         if (sel_base) allocator_.release(*sel_base, 2, SlotPoolKind::PersistentStrip, true);
         if (rec_base) allocator_.release(*rec_base, 2, SlotPoolKind::PersistentStrip, true);
+        if (inmon_base) allocator_.release(*inmon_base, 2, SlotPoolKind::PersistentStrip, true);
         return std::nullopt;
     }
 
@@ -222,6 +234,7 @@ std::optional<PersistentStripSlot> TopologyAndSubscriptionManager::acquire_strip
     slot.solo_local_slot = *solo_base;
     slot.select_local_slot = *sel_base;
     slot.rec_local_slot = *rec_base;
+    slot.input_mon_local_slot = *inmon_base;
     slot.state = PersistentSlotState::ActiveVisible;
     slot.consumers.insert(consumer_id);
 
@@ -230,6 +243,7 @@ std::optional<PersistentStripSlot> TopologyAndSubscriptionManager::acquire_strip
     active_slot_to_track_[slot.solo_local_slot] = {track, StripSlotKind::Solo};
     active_slot_to_track_[slot.select_local_slot] = {track, StripSlotKind::Select};
     active_slot_to_track_[slot.rec_local_slot] = {track, StripSlotKind::RecordLed};
+    active_slot_to_track_[slot.input_mon_local_slot] = {track, StripSlotKind::InputMonitor};
     need_wire_0014_out = true;
     need_wire_006f_on_out = true;
     return slot;
@@ -261,14 +275,16 @@ void TopologyAndSubscriptionManager::confirm_quarantined_slot_closed(uint32_t fa
     auto& slot = it->second;
     if (!off_ok) {
         allocator_.release(slot.local_proc_id, 2, SlotPoolKind::PersistentStrip, false);
-        for (uint32_t sid : {slot.fader_local_slot, slot.solo_local_slot, slot.select_local_slot, slot.rec_local_slot}) {
+        for (uint32_t sid : {slot.fader_local_slot, slot.solo_local_slot, slot.select_local_slot,
+                             slot.rec_local_slot, slot.input_mon_local_slot}) {
             if (sid != 0) allocator_.release(sid, 2, SlotPoolKind::PersistentStrip, false);
         }
         reconnect_escalation_ = true;
         metrics_.increment_counter("quarantined_close_failed_escalations");
         return;
     }
-    for (uint32_t sid : {slot.fader_local_slot, slot.solo_local_slot, slot.select_local_slot, slot.rec_local_slot}) {
+    for (uint32_t sid : {slot.fader_local_slot, slot.solo_local_slot, slot.select_local_slot,
+                         slot.rec_local_slot, slot.input_mon_local_slot}) {
         auto qit = quarantined_by_slot_.find(sid);
         if (qit != quarantined_by_slot_.end()) qit->second.state = PersistentSlotState::Closed;
     }
@@ -571,6 +587,7 @@ void TopologyAndSubscriptionManager::update_track_live_switch(const TrackKey& ke
             else if (sw_name == "solo") t.solo = on;
             else if (sw_name == "select") t.selected = on;
             else if (sw_name == "rec") t.rec_arm = on;
+            else if (sw_name == "input_mon") t.input_monitor = on;
             break;
         }
     }
@@ -584,6 +601,18 @@ void TopologyAndSubscriptionManager::update_track_live_auto_mode(const TrackKey&
             break;
         }
     }
+}
+
+std::optional<TrackKey> TopologyAndSubscriptionManager::update_track_live_color(
+    uint32_t track_hid, const std::string& color_hex) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& t : current_tracks_) {
+        if (t.key.handle_id == track_hid) {
+            t.color_hex = color_hex;
+            return t.key;
+        }
+    }
+    return std::nullopt;
 }
 
 size_t TopologyAndSubscriptionManager::active_slot_count() const {

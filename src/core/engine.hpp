@@ -33,6 +33,8 @@ struct HostFeedbackEvent {
         TransportChanged,
         DawFocusChanged,
         DawLeftmostBankChanged,
+        AttentionChanged,
+        TrackColorChanged,
         PanParamChanged
     } kind{Kind::HostStateChanged};
 
@@ -128,8 +130,11 @@ public:
     virtual bool set_pan_3d(const std::string& device_id, uint64_t gesture_id,
                             const TrackKey& track, float x, float y, float z) = 0;
     virtual bool set_track_switch(const std::string& device_id, const TrackKey& track,
-                                  const std::string& sw_name, bool on) = 0;
+                                  const std::string& sw_name, bool on, bool is_toggle = false) = 0;
     virtual bool set_transport(const std::string& device_id, const std::string& cmd, bool on) = 0;
+    virtual bool set_attention_track(const TrackKey& track) { (void)track; return false; }
+    virtual bool clear_attention_track() { return false; }
+    virtual void record_device_rx_latency_ms(double ms) { (void)ms; }
 
     // Advanced EUCON core features (Automation Mode, AAX Plugins, Sends/I/O, Global Commands, Pan Readback).
     virtual std::optional<std::string> read_automation_mode(const TrackKey& track) { (void)track; return std::nullopt; }
@@ -246,8 +251,11 @@ public:
     bool set_pan_3d(const std::string& device_id, uint64_t gesture_id,
                     const TrackKey& track, float x, float y, float z) override;
     bool set_track_switch(const std::string& device_id, const TrackKey& track,
-                          const std::string& sw_name, bool on) override;
+                          const std::string& sw_name, bool on, bool is_toggle = false) override;
     bool set_transport(const std::string& device_id, const std::string& cmd, bool on) override;
+    bool set_attention_track(const TrackKey& track) override;
+    bool clear_attention_track() override;
+    void record_device_rx_latency_ms(double ms) override;
 
     std::optional<std::string> read_automation_mode(const TrackKey& track) override;
     AutoModeResult set_automation_mode(const TrackKey& track, const std::string& mode_name_or_idx) override;
@@ -306,6 +314,8 @@ private:
     std::optional<ControlHandle> resolve_track_control(const TrackKey& track, uint32_t p23,
                                                        std::optional<uint32_t> pt_role = std::nullopt) const;
     std::optional<bool> read_strip_led_live_002f(const TrackKey& track, uint32_t pt_role);
+    std::optional<bool> read_transport_lamp_live_002f(const std::string& cmd);
+    void sync_transport_lamps_live();
     struct CachedPanAxes {
         std::optional<ControlHandle> pan_primary;
         std::optional<ControlHandle> front_rear;
@@ -438,7 +448,11 @@ private:
     std::atomic<bool> cb_alive_{false};
     std::atomic<bool> refresh_requested_{false};
     std::atomic<int64_t> last_0015_mono_ms_{0};
+    std::atomic<uint64_t> last_transport_tick_val_{0};
+    std::atomic<int64_t> last_transport_tick_mono_ms_{0};
     int64_t next_focus_poll_ms_{0};
+    // Pending fader write timestamps for P1-3 action_to_host_confirm_ms measurement (protected by state_mu_):
+    std::map<TrackKey, int64_t> pending_fader_write_ms_;
     // Protected by state_mu_:
     std::string last_daw_focus_pid_;
     std::string last_daw_leftmost_pid_;

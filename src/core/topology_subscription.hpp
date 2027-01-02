@@ -27,7 +27,8 @@ enum class StripSlotKind {
     Fader,      // p23=6 (Volume fader prim=0 + Mute LED)
     Solo,       // p23=9 (Solo LED)
     Select,     // p23=10 (Select LED)
-    RecordLed   // p23=12 (Record Arm LED)
+    RecordLed,  // p23=12 (Record Arm LED)
+    InputMonitor// p23=7 / role=15 (Input Monitor LED)
 };
 
 struct PersistentStripSlot {
@@ -41,6 +42,7 @@ struct PersistentStripSlot {
     uint32_t solo_local_slot{0};
     uint32_t select_local_slot{0};
     uint32_t rec_local_slot{0};
+    uint32_t input_mon_local_slot{0};
     PersistentSlotState state{PersistentSlotState::Unbound};
     std::set<std::string> consumers;  // Shared upstream consumer IDs (e.g. "deviceA", "deviceB")
 };
@@ -94,12 +96,13 @@ public:
     void mark_topology_dirty();
     bool is_topology_dirty() const;
 
-    // Apply freshly enumerated track snapshot + optional session root handle (hid, gen).
-    // NOTE: session root stability is treated conservatively: if root shifts OR all prior tracks shift (hid, gen),
+    // Apply freshly enumerated track snapshot + optional session root handle (hid, gen) + optional 0x000A session signature.
+    // NOTE: session root stability is treated conservatively: if session signature or root shifts OR all prior tracks shift (hid, gen),
     // it is classified as SessionSwitch!
     TopologyDiffResult apply_track_enumeration(
         const std::vector<TrackSnapshot>& new_tracks,
-        std::optional<std::pair<uint32_t, uint32_t>> session_root_hg = std::nullopt);
+        std::optional<std::pair<uint32_t, uint32_t>> session_root_hg = std::nullopt,
+        const std::string& session_signature = "");
 
     // Register/acquire shared upstream strip subscription for consumer_id.
     // Returns existing slot when already bound (zero duplicate 0x0014!).
@@ -143,6 +146,7 @@ public:
     void update_track_live_fader(const TrackKey& key, float norm, const std::string& text);
     void update_track_live_switch(const TrackKey& key, const std::string& sw_name, bool on);
     void update_track_live_auto_mode(const TrackKey& key, const std::string& mode_label);
+    std::optional<TrackKey> update_track_live_color(uint32_t track_hid, const std::string& color_hex);
     size_t active_slot_count() const;
     size_t quarantined_slot_count() const;
     size_t active_touch_count() const;
@@ -161,6 +165,7 @@ private:
     bool reconnect_escalation_{false};
     uint64_t next_slot_gen_{1};
     std::optional<std::pair<uint32_t, uint32_t>> last_session_root_hg_;
+    std::string last_session_sig_;
     std::vector<TrackSnapshot> current_tracks_;
     std::map<TrackKey, PersistentStripSlot> active_by_track_;
     std::map<uint32_t, std::pair<TrackKey, StripSlotKind>> active_slot_to_track_;

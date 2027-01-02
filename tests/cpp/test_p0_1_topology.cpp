@@ -118,5 +118,31 @@ int main() {
         wrap_alloc.release(*tmp, 2, SlotPoolKind::EphemeralTemp, true);
     }
 
+    // 6. Session-switch detection via 0x000A session signature change even when track GUIDs/handles look identical!
+    {
+        SlotAllocator alloc;
+        MetricsCollector metrics;
+        TopologyAndSubscriptionManager mgr(alloc, metrics, "cli_sig");
+        mgr.begin_new_connection_epoch(1, 1);
+
+        TrackSnapshot t1;
+        t1.index = 0;
+        t1.key = {100, 1, "{AAA-111}"};
+        t1.name = "Lead";
+        auto d0 = mgr.apply_track_enumeration({t1}, std::nullopt, "/tmp/Mix_A/Mix_A.ptx");
+        EXPECT_EQ(d0.new_session_instance_id, 1u);
+
+        bool n14 = false, n6f = false;
+        EXPECT_TRUE(mgr.acquire_strip_consumer(t1.key, "devA", n14, n6f).has_value());
+
+        // Same GUID & handle, different 0x000A session path -> MUST classify as SessionSwitch!
+        auto d1 = mgr.apply_track_enumeration({t1}, std::nullopt, "/tmp/Mix_B/Mix_B.ptx");
+        EXPECT_TRUE(d1.kind == TopologyChangeKind::SessionSwitch);
+        EXPECT_EQ(d1.new_session_instance_id, 2u);
+        EXPECT_TRUE(d1.reconnect_required);
+        EXPECT_EQ(d1.slots_to_close_same_session.size(), 0u);  // NEVER release old-session handles on new session!
+        EXPECT_EQ(d1.stale_session_quarantined.size(), 1u);
+    }
+
     return opendof::test::report_and_exit("test_p0_1_topology");
 }

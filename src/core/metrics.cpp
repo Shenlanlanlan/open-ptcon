@@ -1,5 +1,7 @@
 #include "core/metrics.hpp"
 
+#include <algorithm>
+#include <iomanip>
 #include <sstream>
 
 namespace opendof::core {
@@ -25,6 +27,10 @@ void MetricsCollector::record_unknown_slot_rx(uint32_t slot) {
 
 void MetricsCollector::record_latency(const LatencySample& sample) {
     std::lock_guard<std::mutex> lk(mu_);
+    constexpr size_t kMaxSamples = 4096;
+    if (latencies_.size() >= kMaxSamples) {
+        latencies_.erase(latencies_.begin(), latencies_.begin() + 512);
+    }
     latencies_.push_back(sample);
 }
 
@@ -60,9 +66,30 @@ std::vector<LatencySample> MetricsCollector::snapshot_latencies() const {
     return latencies_;
 }
 
+LatencyStats MetricsCollector::compute_latency_stats(const std::string& metric_name) const {
+    std::vector<double> vals;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& s : latencies_) {
+            if (s.metric_name == metric_name) vals.push_back(s.duration_ms);
+        }
+    }
+    LatencyStats st;
+    if (vals.empty()) return st;
+    std::sort(vals.begin(), vals.end());
+    st.count = vals.size();
+    st.p50_ms = vals[vals.size() / 2];
+    st.p95_ms = vals[std::min(vals.size() - 1, (vals.size() * 95) / 100)];
+    st.max_ms = vals.back();
+    return st;
+}
+
 std::string MetricsCollector::to_json_summary() const {
+    auto s_confirm = compute_latency_stats("action_to_host_confirm_ms");
+    auto s_dev_rx = compute_latency_stats("host_auto_to_device_rx_ms");
     std::lock_guard<std::mutex> lk(mu_);
     std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2);
     oss << "{\"counters\":{";
     bool first = true;
     for (const auto& [k, v] : named_counters_) {
@@ -71,7 +98,11 @@ std::string MetricsCollector::to_json_summary() const {
         oss << "\"" << k << "\":" << v;
     }
     oss << "},\"slot_count\":" << slot_counters_.size()
-        << ",\"latency_samples\":" << latencies_.size() << "}";
+        << ",\"latency_samples\":" << latencies_.size()
+        << ",\"action_to_host_confirm_ms\":{\"count\":" << s_confirm.count
+        << ",\"p50\":" << s_confirm.p50_ms << ",\"p95\":" << s_confirm.p95_ms << ",\"max\":" << s_confirm.max_ms << "}"
+        << ",\"host_auto_to_device_rx_ms\":{\"count\":" << s_dev_rx.count
+        << ",\"p50\":" << s_dev_rx.p50_ms << ",\"p95\":" << s_dev_rx.p95_ms << ",\"max\":" << s_dev_rx.max_ms << "}}";
     return oss.str();
 }
 

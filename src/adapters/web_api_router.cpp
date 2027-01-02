@@ -390,7 +390,7 @@ WebWsAdapter::HttpResponse WebWsAdapter::route_http_request(
         js << "{\"service\":\"open-ptcon\",\"api_version\":1,\"headless\":" << (web_dir_.empty() ? "true" : "false")
            << ",\"native_client_ready\":true,\"ws_path\":\"/ws\",\"control_ws_path\":\"/ws?role=control\""
            << ",\"endpoints\":["
-           << "\"/api/v1/info\",\"/api/v1/diagnostics\",\"/api/v1/coexistence\",\"/api/v1/tracks\","
+           << "\"/api/v1/info\",\"/api/v1/diagnostics\",\"/api/v1/coexistence\",\"/api/v1/tracks\",\"/api/v1/attention\","
            << "\"/api/v1/devices\",\"/api/v1/device/config\",\"/api/v1/profiles\","
            << "\"/api/v1/profiles/import\",\"/api/v1/profiles/reload\",\"/api/v1/profiles/delete\","
            << "\"/api/v1/midi/ports\",\"/api/v1/midi/attach\",\"/api/v1/midi/detach\","
@@ -449,6 +449,34 @@ WebWsAdapter::HttpResponse WebWsAdapter::route_http_request(
         return res;
     }
 
+    if (path_part == "/api/attention") {
+        if (method == "POST") {
+            auto pr = profiles::parse_json(req_body);
+            bool ok = false;
+            if (pr.ok && pr.value.is_object()) {
+                if (pr.value.get_bool("clear", false)) {
+                    ok = engine_.clear_attention_track();
+                } else if (const auto* idx_v = pr.value.get("track_index"); idx_v && idx_v->is_number()) {
+                    int tidx = static_cast<int>(idx_v->as_int());
+                    auto trks = engine_.tracks();
+                    if (tidx >= 0 && static_cast<size_t>(tidx) < trks.size()) {
+                        ok = engine_.set_attention_track(trks[static_cast<size_t>(tidx)].key);
+                    }
+                }
+            }
+            if (!ok) res.status = "400 Bad Request";
+            auto st = engine_.coexistence_status();
+            res.body = std::string("{\"ok\":") + (ok ? "true" : "false") +
+                       ",\"track_index\":" + std::to_string(st.daw_attention_track_idx) +
+                       ",\"track_name\":\"" + json_escape(st.daw_attention_track_name) + "\"}";
+            return res;
+        }
+        auto st = engine_.coexistence_status();
+        res.body = "{\"ok\":true,\"track_index\":" + std::to_string(st.daw_attention_track_idx) +
+                   ",\"track_name\":\"" + json_escape(st.daw_attention_track_name) + "\"}";
+        return res;
+    }
+
     if (path_part == "/api/tracks") {
         auto trks = engine_.tracks();
         std::ostringstream js;
@@ -465,6 +493,7 @@ WebWsAdapter::HttpResponse WebWsAdapter::route_http_request(
                << ",\"solo\":" << (t.solo ? "true" : "false")
                << ",\"selected\":" << (t.selected ? "true" : "false")
                << ",\"rec_arm\":" << (t.rec_arm ? "true" : "false")
+               << ",\"input_monitor\":" << (t.input_monitor ? "true" : "false")
                << ",\"channel_format\":\"" << json_escape(t.channel_format) << "\""
                << ",\"output_routing\":\"" << json_escape(t.output_routing) << "\""
                << ",\"color_hex\":\"" << json_escape(t.color_hex) << "\""

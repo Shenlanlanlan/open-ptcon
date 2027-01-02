@@ -753,6 +753,16 @@ void MidiMcuAdapter::on_bridge_action(const std::string& port_name, const bridge
             unit.rec_state[ch] = act.bool_val;
             midi_->send_short(port_name, 0x90, static_cast<uint8_t>(mcu::NOTE_REC_BASE + ch), act.bool_val ? 0x7Fu : 0x00u);
             break;
+        case bridge::ControlParam::TrackColor:
+            if (unit.color_sysex_72 && !act.text_val.empty()) {
+                uint8_t c8 = mcu::hex_color_to_mcu8(act.text_val);
+                if (unit.strip_colors[ch] != c8) {
+                    unit.strip_colors[ch] = c8;
+                    auto csyx = mcu::build_color_sysex_72(unit.sysex_dev_id, unit.strip_colors);
+                    midi_->send_bytes(port_name, csyx.data(), csyx.size());
+                }
+            }
+            break;
         case bridge::ControlParam::MeterMain: {
             float v = (!act.axes.empty() && act.meter_avail != core::MeterAvailability::Unavailable)
                           ? act.axes[0].value

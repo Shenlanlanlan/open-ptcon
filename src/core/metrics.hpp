@@ -40,6 +40,13 @@ struct SlotCounter {
     uint64_t slot_gen{0};
 };
 
+struct LatencyStats {
+    size_t count{0};
+    double p50_ms{0.0};
+    double p95_ms{0.0};
+    double max_ms{0.0};
+};
+
 // P1-3 inline real-time metrics collector (no tail-window log scanning!).
 class MetricsCollector {
 public:
@@ -52,6 +59,7 @@ public:
     uint64_t get_counter(const std::string& name) const;
     uint64_t total_quarantined_forwarded() const;
     std::vector<LatencySample> snapshot_latencies() const;
+    LatencyStats compute_latency_stats(const std::string& metric_name) const;
     std::string to_json_summary() const;
     void reset();
 
